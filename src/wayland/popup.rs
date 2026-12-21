@@ -11,7 +11,7 @@ use smithay_client_toolkit::{
 };
 use tiny_skia::{Color, Pixmap};
 use wayland_client::{
-    Dispatch, QueueHandle,
+    Dispatch, Proxy, QueueHandle,
     protocol::{wl_seat::WlSeat, wl_shm, wl_surface::WlSurface},
 };
 use wayland_protocols::{
@@ -27,7 +27,43 @@ use wayland_protocols::{
 
 use crate::render::{blit_pixmap_to_argb8888, text::TextRenderer};
 use crate::state::{AppState, PopupKind, Rect, UiAction};
-use crate::ui::{PopupView, create_popup_view};
+use crate::ui::{PopupView, create_popup_view, widgets::MAX_POPUP_HEIGHT};
+
+/// Clamps logical popover dimensions to valid non-zero bounds capped at [`MAX_POPUP_HEIGHT`].
+pub fn clamp_popup_size(width: u32, height: u32) -> (u32, u32) {
+    (width.max(1), height.clamp(1, MAX_POPUP_HEIGHT))
+}
+
+fn build_positioner(
+    xdg_shell: &XdgShell,
+    width: u32,
+    height: u32,
+    anchor_rect: Rect,
+    bar_width: u32,
+) -> Result<XdgPositioner, Box<dyn std::error::Error>> {
+    let positioner = XdgPositioner::new(xdg_shell)?;
+    positioner.set_size(width as i32, height as i32);
+
+    let (ax, ay, aw, ah) = anchor_rect.to_anchor_i32();
+    positioner.set_anchor_rect(ax, ay, aw, ah);
+
+    // Right-side widgets align their popup's top-right corner with the widget's bottom-right.
+    let is_right_half = anchor_rect.x + anchor_rect.width * 0.5 >= (bar_width as f32) * 0.5;
+    if is_right_half {
+        positioner.set_anchor(xdg_positioner::Anchor::BottomRight);
+        positioner.set_gravity(xdg_positioner::Gravity::BottomLeft);
+    } else {
+        positioner.set_anchor(xdg_positioner::Anchor::BottomLeft);
+        positioner.set_gravity(xdg_positioner::Gravity::BottomRight);
+    }
+    positioner.set_offset(0, 6);
+    positioner.set_constraint_adjustment(
+        xdg_positioner::ConstraintAdjustment::SlideX
+            | xdg_positioner::ConstraintAdjustment::SlideY
+            | xdg_positioner::ConstraintAdjustment::FlipY,
+    );
+    Ok(positioner)
+}
 
 /// Ephemeral native `xdg_popup` and its **dedicated** `wl_shm` `SlotPool`.
 ///
@@ -40,6 +76,10 @@ pub struct ActivePopup {
     fractional_scale: Option<WpFractionalScaleV1>,
     pool: SlotPool,
     pub view: Box<dyn PopupView>,
+    anchor_rect: Rect,
+    bar_width: u32,
+    reposition_token: u32,
+    last_requested_size: (u32, u32),
     pub width: u32,
     pub height: u32,
     pub scale_120: u32,
@@ -75,31 +115,9 @@ impl ActivePopup {
         FData: Send + Sync + 'static,
     {
         let view = create_popup_view(kind);
-        let (width, height) = view.desired_size(state);
-        let width = width.max(1);
-        let height = height.max(1);
-
-        let positioner = XdgPositioner::new(xdg_shell)?;
-        positioner.set_size(width as i32, height as i32);
-
-        let (ax, ay, aw, ah) = anchor_rect.to_anchor_i32();
-        positioner.set_anchor_rect(ax, ay, aw, ah);
-
-        // Right-side widgets align their popup's top-right corner with the widget's bottom-right.
-        let is_right_half = anchor_rect.x + anchor_rect.width * 0.5 >= (bar_width as f32) * 0.5;
-        if is_right_half {
-            positioner.set_anchor(xdg_positioner::Anchor::BottomRight);
-            positioner.set_gravity(xdg_positioner::Gravity::BottomLeft);
-        } else {
-            positioner.set_anchor(xdg_positioner::Anchor::BottomLeft);
-            positioner.set_gravity(xdg_positioner::Gravity::BottomRight);
-        }
-        positioner.set_offset(0, 6);
-        positioner.set_constraint_adjustment(
-            xdg_positioner::ConstraintAdjustment::SlideX
-                | xdg_positioner::ConstraintAdjustment::SlideY
-                | xdg_positioner::ConstraintAdjustment::FlipY,
-        );
+        let (raw_w, raw_h) = view.desired_size(state);
+        let (width, height) = clamp_popup_size(raw_w, raw_h);
+        let positioner = build_positioner(xdg_shell, width, height, anchor_rect, bar_width)?;
 
         let surface = compositor.create_surface(qh);
         let viewport = viewporter.map(|vp| vp.get_viewport(&surface, qh, ()));
@@ -124,6 +142,10 @@ impl ActivePopup {
             fractional_scale,
             pool,
             view,
+            anchor_rect,
+            bar_width,
+            reposition_token: 0,
+            last_requested_size: (width, height),
             width,
             height,
             scale_120: initial_scale_120.max(120),
@@ -146,8 +168,59 @@ impl ActivePopup {
         (w, h)
     }
 
+    pub fn collect_open_actions(&mut self, state: &AppState) -> Vec<UiAction> {
+        self.view.on_open(state)
+    }
+
     pub fn collect_close_actions(&mut self) -> Vec<UiAction> {
         self.view.on_close()
+    }
+
+    /// Synchronizes popup dimensions with `view.desired_size(state)`.
+    ///
+    /// Returns `true` when an `xdg_popup::reposition` request (v3+) was sent so rendering waits
+    /// for the compositor's follow-up `configure` event before attaching a new-sized buffer.
+    pub fn sync_desired_size(&mut self, state: &AppState, xdg_shell: &XdgShell) -> bool {
+        let (raw_w, raw_h) = self.view.desired_size(state);
+        let (desired_w, desired_h) = clamp_popup_size(raw_w, raw_h);
+        if desired_w == self.width && desired_h == self.height {
+            self.last_requested_size = (desired_w, desired_h);
+            return false;
+        }
+        // Avoid re-requesting the exact same size if the compositor constrained `configure`.
+        if (desired_w, desired_h) == self.last_requested_size {
+            return false;
+        }
+
+        self.last_requested_size = (desired_w, desired_h);
+        self.width = desired_w;
+        self.height = desired_h;
+        self.popup
+            .xdg_surface()
+            .set_window_geometry(0, 0, desired_w as i32, desired_h as i32);
+
+        if self.popup.xdg_popup().version() >= 3 {
+            match build_positioner(
+                xdg_shell,
+                desired_w,
+                desired_h,
+                self.anchor_rect,
+                self.bar_width,
+            ) {
+                Ok(positioner) => {
+                    self.reposition_token = self.reposition_token.wrapping_add(1);
+                    self.popup
+                        .xdg_popup()
+                        .reposition(&positioner, self.reposition_token);
+                    return true;
+                }
+                Err(err) => {
+                    log::warn!("failed to build xdg_positioner for popup reposition: {err}");
+                }
+            }
+        }
+
+        false
     }
 
     /// Renders the popup into its dedicated `wl_shm` buffer and commits once.
@@ -181,6 +254,9 @@ impl ActivePopup {
         blit_pixmap_to_argb8888(&pixmap, canvas);
 
         let surface = self.popup.wl_surface();
+        self.popup
+            .xdg_surface()
+            .set_window_geometry(0, 0, self.width as i32, self.height as i32);
         if let Some(viewport) = &self.viewport {
             surface.set_buffer_scale(1);
             viewport.set_destination(self.width as i32, self.height as i32);
@@ -208,5 +284,26 @@ impl Drop for ActivePopup {
         }
         // `self.popup` Drop destroys `xdg_popup`, `xdg_surface`, and `wl_surface`;
         // `self.pool` Drop unmaps and closes the dedicated shm memfd immediately.
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clamp_popup_size_enforces_min_one_and_max_height() {
+        assert_eq!(clamp_popup_size(0, 0), (1, 1));
+        assert_eq!(clamp_popup_size(280, 0), (280, 1));
+        assert_eq!(clamp_popup_size(0, 120), (1, 120));
+        assert_eq!(clamp_popup_size(320, 240), (320, 240));
+        assert_eq!(
+            clamp_popup_size(320, MAX_POPUP_HEIGHT),
+            (320, MAX_POPUP_HEIGHT)
+        );
+        assert_eq!(
+            clamp_popup_size(320, MAX_POPUP_HEIGHT + 500),
+            (320, MAX_POPUP_HEIGHT)
+        );
     }
 }

@@ -177,7 +177,9 @@ impl WaylandState {
         if self.app.popup_dirty {
             if let Some(popup) = self.popup.as_mut() {
                 if popup.configured {
-                    popup.render(&self.app, &mut self.text);
+                    if !popup.sync_desired_size(&self.app, &self.xdg_shell) {
+                        popup.render(&self.app, &mut self.text);
+                    }
                     self.app.popup_dirty = false;
                 }
             } else {
@@ -222,9 +224,11 @@ impl WaylandState {
             &self.app,
             qh,
         ) {
-            Ok(active) => {
-                self.popup = Some(active);
+            Ok(mut active) => {
                 self.app.active_popup = Some(kind);
+                let open_actions = active.collect_open_actions(&self.app);
+                self.pending_actions.extend(open_actions);
+                self.popup = Some(active);
                 self.app.popup_dirty = false; // Will render upon PopupHandler::configure
             }
             Err(err) => {
