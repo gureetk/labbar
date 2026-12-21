@@ -1,0 +1,131 @@
+# `labbar` — Lightweight Rust Wayland Bar & Control Center
+
+**Repository:** `github.com/gureetk/labbar`  
+**Binary:** `labbar`  
+**Config:** `~/.config/labbar/theme.toml`
+
+`labbar` is a minimal, strictly CPU-rendered (`wl_shm`) Wayland top bar and integrated popover control center written in Rust for `labwc` (and compatible `wlroots` compositors). It is designed for ultra-low idle RAM (~10–20 MB on 16 KiB page Apple Silicon / Alpine Linux) and 0% idle CPU usage, replacing Waybar, Python/GTK3 quick-settings panels, and separate GUI applets with a single native binary.
+
+---
+
+## 1. Core Architectural Constraints
+
+1. **Strictly CPU-Rendered (`wl_shm`):** Do **not** use `wgpu`, `egui`, `iced`, `slint` (wgpu), or `gtk4-rs`. Initializing an OpenGL/Vulkan context via Mesa/AGX on Apple Silicon pulls ~50–100+ MB of shader compiler libraries into RAM. All rendering must use `tiny-skia` + `cosmic-text` + `resvg` into `wl_shm` pixel buffers.
+2. **Strict Dirty-Flag Rendering (Battery Rule):** `labbar` must be 100% event-driven and sleep at **0% CPU** on `epoll` when idle. Only call `render()` and `commit()` when visible state actually changes (Wayland event, D-Bus signal, pointer hover/drag, `SIGUSR1`, netlink power uevent, or clock minute boundary). **Never** run an unconditional 60 Hz `wl_surface::frame` loop, and schedule the clock timer strictly on the next minute boundary rather than polling every second.
+3. **Zero-Idle Popup Buffers:** When a popover (`xdg_popup`) closes, destroy the `xdg_popup` surface and drop its dedicated `wl_shm` pixel buffer immediately. Idle memory is limited to the thin top-bar buffer and a bounded icon cache (~10–20 MB total).
+4. **No Custom Text-Input Widget (v1):** Build clickable rows, toggle pills, and drag sliders natively. For entering a new Wi-Fi password, dismiss the active popover first, then spawn `fuzzel --dmenu --password --prompt "Password: "` and pass the result to `iwd`.
+5. **Alpine-First with Removable Fedora Test Shim:** Target `iwd` (`net.connman.iwd`) and `org.freedesktop.login1` (`elogind` / `systemd-logind`) directly. Because `systemd-logind` and `elogind` share the exact same `org.freedesktop.login1` D-Bus API, **only** Wi-Fi differs during Fedora testing. Quarantine the temporary `NetworkManager` fallback in `src/backends/wifi_nm.rs` gated behind `#[cfg(feature = "fedora-test")]` so it can be cleanly deleted after Alpine migration.
+
+---
+
+## 2. Rust Stack & Build Profile
+
+* **MSRV:** Rust `1.86.0+` (required by `smithay-client-toolkit` `0.21.1`).
+* **`Cargo.toml` features & release profile:**
+
+```toml
+[features]
+default = []
+fedora-test = [] # Temporary Phase 1 NetworkManager backend; delete after Alpine migration
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
+```
+
+* **Wayland Client:** `smithay-client-toolkit` (`0.21.1`, without `calloop`) + `wayland-client` + `wayland-protocols` (`ext_workspace_v1`, `wp_fractional_scale_v1`, `wp_viewporter`) + `wayland-protocols-wlr` (`zwlr_foreign_toplevel_manager_v1`, `zwlr_layer_shell_v1`). Driven on the single-threaded `tokio` `current_thread` runtime via `AsyncFd`.
+* **2D Rendering & Icons:** `tiny-skia` (rounded rects, pills, sliders, alpha compositing), `cosmic-text` (HiDPI text + Font Awesome / Nerd Font glyphs), `resvg` + `image` (PNG-only; SVG/PNG `.desktop` app icons), `freedesktop-icons` (icon theme lookup with bounded in-memory cache).
+* **System Backends:** `zbus` (`default-features = false, features = ["tokio"]` for `iwd`, `bluez`, `org.freedesktop.login1`), `tokio` (single-threaded `current_thread` runtime to minimize thread stack overhead on 16 KiB pages), `wpctl` CLI wrapper for v1 audio, `toml` + `serde` (`theme.toml` loader).
+
+---
+
+## 3. Wayland Protocol Contracts
+
+1. **Top Bar (`zwlr_layer_surface_v1`):**
+   * Single bar on compositor's default output (`output = None`).
+   * Layer: `Top`, Anchor: `Top | Left | Right`, Exclusive zone: `36px` logical (`30px` pill height + `6px` top margin, scaled by `wp_fractional_scale_v1` + `wp_viewporter` or `wl_surface::set_buffer_scale` fallback).
+2. **Workspaces (`ext_workspace_v1`):**
+   * Bind `ext_workspace_manager_v1`, track workspace names (`1`, `2`, `3`, `4`) and active/urgent states. Stage updates and publish on `done`.
+   * Left-click on a workspace pill calls `workspace.activate()` + `manager.commit()`.
+3. **Clickable App-Icon Taskbar (`zwlr_foreign_toplevel_manager_v1`):**
+   * Track open toplevels (`app_id`, `title`, `state` including `activated`/`minimized`). Stage updates and publish on `done`.
+   * Resolve `app_id` → `.desktop` icon path once and cache the rasterized `tiny-skia::Pixmap` at `18×18` logical px (scaled to buffer scale, bounded LRU cache).
+   * **Left-click:** Toggle focus/minimize (`set_minimized` if already active, else `unset_minimized` + `activate`).
+   * **Middle-click:** `close()`.
+4. **Native Integrated Popovers (`xdg_popup`):**
+   * Spawn via `zwlr_layer_surface_v1::get_popup(xdg_popup, positioner)`.
+   * Anchor `xdg_positioner` to the clicked bar widget's bounding rectangle (`Gravity::Bottom`, `Anchor::BottomRight` for right-side widgets).
+   * Call `xdg_popup::grab(seat, serial)` so clicking anywhere outside the popup or pressing `Esc` triggers `popup_done`, which destroys the popup and drops its dedicated `wl_shm` `SlotPool`.
+
+---
+
+## 4. Visual Design & `theme.toml`
+
+`labbar` renders a **floating, translucent dark pill bar** with a **coral** accent color across active indicators, sliders, and toggles.
+
+### Default Geometry & Typography
+* **Bar strip:** Transparent full-width top strip, `30px` pill height, `6px` top margin, `8px` left/right margins, `6px` gap between floating pills.
+* **Pills:** `10px` border radius, `11px` horizontal padding (`3px` for the compact workspace pill; `7px` per item inside the unified right status cluster), `#16161e` at `92%` opacity.
+* **Fonts:** `sans-serif` at `13px` logical for text; `"Font Awesome 6 Free"` / `"Font Awesome 6 Brands"` (bold/solid) for monochrome bar/popover icons.
+
+### Default Color Palette (Dark + Coral)
+* `bg`: `#16161e` (bar pills at `0.92` alpha; solid popovers)
+* `hover` / `border`: `#2a2c3a` (hover states, slider tracks, `1px` popover borders)
+* `fg`: `#e6e6ef` (primary text & active icons)
+* `muted`: `#8a8ca0` (inactive workspaces, disconnected/muted/off icons)
+* `accent`: **`#ff7f6b`** (**coral** — active workspace pill, `2px` active taskbar underline, active toggle switches, slider fills, active row highlights)
+* `green`: `#9ece6a` (charging/plugged battery, connected status dot)
+* `amber`: `#e0af68` (warning battery, Do Not Disturb bell)
+* `red`: `#f7768e` (critical battery, urgent workspaces, destructive power actions)
+
+### Module State Highlights
+* **Workspaces:** Inactive numbers are `muted` on transparent; active workspace is a solid **coral (`#ff7f6b`)** pill (`7px` radius) with `#16161e` text.
+* **Taskbar:** Collapses/hides completely when no windows are open. Open windows show `18×18` full-color icons; active window gets a `#2a2c3a` pill + `2px` bottom **coral (`#ff7f6b`)** underline; minimized windows render at `50%` opacity.
+* **Popovers:** Solid `#16161e` background, `1px solid #2a2c3a` border, `10px` corner radius, `#2a2c3a` row hover, **coral (`#ff7f6b`)** slider fills and active toggle pills.
+
+### Optional `~/.config/labbar/theme.toml`
+Loaded on startup (falling back to compiled-in defaults above) so colors, bar height, margins, radius, font size, and `[scripts]` paths can be tweaked without recompiling.
+
+---
+
+## 5. Bar Layout, Scripts & Integrated Popovers
+
+### External Scripts & External Sync
+* All external scripts default to `~/.config/labwc/scripts/` and are overridable via `[scripts]` in `~/.config/labbar/theme.toml` (with `~` expansion).
+* `osd.sh` is invoked with `"volume"` on volume adjustments and `"brightness"` on brightness adjustments.
+* Sending `SIGUSR1` (`pkill -USR1 labbar`) triggers an immediate refresh of `wpctl` audio, `makoctl` DND, and `sysfs` battery/backlight state at 0% idle CPU.
+
+### Top Bar Zones
+* **Left:**
+  * `Apps` pill → spawns `fuzzel` (`scripts.launcher`)
+  * Workspaces pill (`1 2 3 4`) → clickable `ext-workspace-v1` pills (coral active highlight)
+  * Taskbar pill → full-color app icons (`wlr-foreign-toplevel-management`, hidden when empty)
+* **Center:**
+  * Clock pill (`ddd MMM d  h:mm a`, waking strictly on minute boundaries) → left-click spawns `scripts.notifications` (`~/.config/labwc/scripts/notifications.sh`)
+  * DND pill (only visible when `makoctl mode` contains `do-not-disturb`, amber bell icon) → left-click toggles DND
+* **Right:**
+  * **Unified Status Cluster pill** (`7px` padding per item):
+    * **Wi-Fi** → left-click opens **Wi-Fi Popover**; right-click toggles Wi-Fi power
+    * **Bluetooth** → left-click opens **Bluetooth Popover**; right-click toggles BT power
+    * **Volume** → left-click opens **Audio Popover**; right-click toggles mute; scroll adjusts volume + triggers `osd.sh volume`
+    * **Brightness** → left-click opens **Control Center Popover**; scroll adjusts brightness + triggers `osd.sh brightness`
+    * **Battery** → left-click opens **Control Center Popover**
+  * **Sliders pill** → left-click opens **Control Center Popover**
+
+### Popover Specifications
+1. **Wi-Fi Popover:**
+   * **Backend:** `net.connman.iwd` over system D-Bus (default). Temporary `#[cfg(feature = "fedora-test")]` `NetworkManager` backend for Phase 1 testing.
+   * **UI:** Header with coral Wi-Fi toggle pill + Scan button; scrollable network list (SSID, lock icon, signal bars, connected checkmark). Unknown secured networks dismiss the popup, spawn `fuzzel --dmenu --password`, and pass the passphrase to `iwd` Agent.
+2. **Bluetooth Popover:**
+   * **Backend:** `org.bluez` over system D-Bus (`Adapter1`, `Device1`, `Battery1`).
+   * **UI:** Header with coral Bluetooth toggle pill + Scan toggle (stops discovery automatically on close); paired devices list (name, connected state, battery % if exposed); discovered devices section for one-click pair + connect.
+3. **Audio Popover:**
+   * **Backend:** `wpctl` CLI wrapper (refreshes on startup, bar scroll/mute, popover open/actions, or `SIGUSR1`).
+   * **UI:** Coral output volume drag slider + mute toggle; selectable output sinks list; input mic drag slider + mute toggle + source selector.
+4. **Control Center Popover:**
+   * **Display & Keyboard Brightness:** Coral drag sliders reading `/sys/class/backlight/*` and `/sys/class/leds/*kbd_backlight*`, writing via `org.freedesktop.login1.Session.SetBrightness` (no root/polkit required).
+   * **Battery Card:** Reads `/sys/class/power_supply/*` directly (`capacity`, `status`, `energy_now`/`power_now` or `charge_now`/`current_now` + `voltage_now`) for percentage, wattage, and time remaining—zero `upower` dependency. Instant plug/unplug via `NETLINK_KOBJECT_UEVENT` + refresh on minute boundary.
+   * **Quick Action Grid:** Do Not Disturb toggle (`makoctl`), Screenshot (`screenshot.sh`), Display Scale (`scale.sh`), Keybinds (`keybinds.sh`), Lock (`lock.sh`), Suspend (immediate), Reboot & Power Off (two-step `"Confirm?"` 3-second inline confirm via `org.freedesktop.login1.Manager`).

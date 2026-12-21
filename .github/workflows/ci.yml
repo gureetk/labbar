@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: Format, Clippy, Test & Dependency Audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy (default / Alpine iwd)
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Clippy (fedora-test shim)
+        run: cargo clippy --all-targets --features fedora-test -- -D warnings
+
+      - name: Test (default)
+        run: cargo test --all-targets
+
+      - name: Test (fedora-test)
+        run: cargo test --all-targets --features fedora-test
+
+      - name: Audit Cargo.lock for forbidden GPU/toolkit/runtime crates
+        run: |
+          if grep -E '^name = "(wgpu|egui|iced|slint|gtk4|ash|glow|calloop|async-io|xkbcommon)"' Cargo.lock; then
+            echo "ERROR: Forbidden GPU, heavy GUI toolkit, or multi-thread runtime crate detected in Cargo.lock!"
+            exit 1
+          fi
+          echo "OK: Cargo.lock is strictly CPU-rendered and single-thread compliant."

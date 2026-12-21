@@ -1,0 +1,45 @@
+[package]
+name = "labbar"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.86"
+description = "Lightweight strictly CPU-rendered Wayland top bar and control center for labwc"
+
+[features]
+default = []
+fedora-test = [] # Temporary Phase 1 NetworkManager backend; delete after Alpine migration
+
+[dependencies]
+# Wayland client (no calloop; EventQueue driven directly by single-threaded tokio AsyncFd)
+smithay-client-toolkit = { version = "0.21.1", default-features = false }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+
+# Strictly CPU 2D rendering & icons (PNG-only image crate; tiny-skia aligned with resvg)
+tiny-skia = "0.11"
+resvg = "0.45"
+cosmic-text = "0.14"
+image = { version = "0.25", default-features = false, features = ["png"] }
+freedesktop-icons = "0.4"
+
+# Single-threaded async runtime & D-Bus (no rt-multi-thread, no async-io thread)
+tokio = { version = "1", features = ["rt", "time", "process", "signal", "net", "sync", "macros"] }
+zbus = { version = "5", default-features = false, features = ["tokio"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+
+# Config, time, errors, logging, Linux syscalls
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+thiserror = "2"
+log = "0.4"
+env_logger = { version = "0.11", default-features = false }
+rustix = { version = "1", features = ["net", "fs"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

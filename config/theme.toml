@@ -1,0 +1,40 @@
+# Default labbar theme configuration
+# Copy to ~/.config/labbar/theme.toml to customize without recompiling.
+# Any omitted section or key falls back to the compiled-in defaults below.
+
+[bar]
+height = 30
+margin_top = 6
+margin_x = 8
+pill_gap = 6
+pill_radius = 10
+pill_padding_x = 11
+workspace_padding_x = 3
+cluster_item_padding_x = 7
+alpha = 0.92
+
+[font]
+family = "sans-serif"
+icon_family = "Font Awesome 6 Free"
+brand_icon_family = "Font Awesome 6 Brands"
+size = 13.0
+
+[colors]
+bg = "#16161e"
+hover = "#2a2c3a"
+border = "#2a2c3a"
+fg = "#e6e6ef"
+muted = "#8a8ca0"
+accent = "#ff7f6b"
+green = "#9ece6a"
+amber = "#e0af68"
+red = "#f7768e"
+
+[scripts]
+launcher = "fuzzel"
+notifications = "~/.config/labwc/scripts/notifications.sh"
+osd = "~/.config/labwc/scripts/osd.sh"
+screenshot = "~/.config/labwc/scripts/screenshot.sh"
+scale = "~/.config/labwc/scripts/scale.sh"
+keybinds = "~/.config/labwc/scripts/keybinds.sh"
+lock = "~/.config/labwc/scripts/lock.sh"
