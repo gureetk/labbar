@@ -1,5 +1,7 @@
 pub mod bar;
 pub mod popup;
+pub mod toplevels;
+pub mod workspaces;
 
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState},
@@ -29,7 +31,7 @@ use smithay_client_toolkit::{
     shm::{Shm, ShmHandler},
 };
 use wayland_client::{
-    Connection, Dispatch, QueueHandle, WEnum,
+    Connection, Dispatch, QueueHandle, WEnum, event_created_child,
     globals::GlobalList,
     protocol::{
         wl_keyboard::{self, WlKeyboard},
@@ -39,17 +41,30 @@ use wayland_client::{
         wl_surface::WlSurface,
     },
 };
-use wayland_protocols::wp::{
-    fractional_scale::v1::client::{
-        wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1,
-        wp_fractional_scale_v1::{self, WpFractionalScaleV1},
+use wayland_protocols::{
+    ext::workspace::v1::client::{
+        ext_workspace_group_handle_v1::{self, ExtWorkspaceGroupHandleV1},
+        ext_workspace_handle_v1::{self, ExtWorkspaceHandleV1},
+        ext_workspace_manager_v1::{self, ExtWorkspaceManagerV1},
     },
-    viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter},
+    wp::{
+        fractional_scale::v1::client::{
+            wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1,
+            wp_fractional_scale_v1::{self, WpFractionalScaleV1},
+        },
+        viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter},
+    },
+};
+use wayland_protocols_wlr::foreign_toplevel::v1::client::{
+    zwlr_foreign_toplevel_handle_v1::{self, ZwlrForeignToplevelHandleV1},
+    zwlr_foreign_toplevel_manager_v1::{self, ZwlrForeignToplevelManagerV1},
 };
 
 use crate::render::text::TextRenderer;
 use crate::state::{AppState, BarHitTarget, PopupKind, Rect, UiAction};
-use crate::wayland::{bar::BarSurface, popup::ActivePopup};
+use crate::wayland::{
+    bar::BarSurface, popup::ActivePopup, toplevels::ToplevelsState, workspaces::WorkspacesState,
+};
 
 /// Linux evdev keycode for Escape (`KEY_ESC`).
 const EVDEV_KEY_ESC: u32 = 1;
@@ -73,6 +88,8 @@ pub struct WaylandState {
     xdg_shell: XdgShell,
     viewporter: Option<WpViewporter>,
     fractional_scale_mgr: Option<WpFractionalScaleManagerV1>,
+    workspaces: WorkspacesState,
+    toplevels: ToplevelsState,
 
     primary_seat: Option<WlSeat>,
     pointer: Option<WlPointer>,
@@ -103,6 +120,8 @@ impl WaylandState {
         let viewporter: Option<WpViewporter> = globals.bind(qh, 1..=1, ()).ok();
         let fractional_scale_mgr: Option<WpFractionalScaleManagerV1> =
             globals.bind(qh, 1..=1, ()).ok();
+        let workspaces = WorkspacesState::bind(globals, qh);
+        let toplevels = ToplevelsState::bind(globals, qh);
 
         let bar_height = app.theme.bar_surface_height();
         let surface = compositor.create_surface(qh);
@@ -134,6 +153,8 @@ impl WaylandState {
             xdg_shell,
             viewporter,
             fractional_scale_mgr,
+            workspaces,
+            toplevels,
             primary_seat: None,
             pointer: None,
             keyboard: None,
@@ -221,6 +242,21 @@ impl WaylandState {
         self.app.active_popup = None;
         self.app.armed_confirm = None;
         self.app.popup_dirty = false;
+    }
+
+    /// Requests activation of workspace `id` via `ext_workspace_v1` (no-op if absent).
+    pub fn activate_workspace(&self, id: u32) {
+        self.workspaces.activate_workspace(id);
+    }
+
+    /// Toggles minimize/focus state for toplevel `id` via `zwlr_foreign_toplevel_manager_v1`.
+    pub fn toggle_toplevel(&self, id: u32, seat: &WlSeat) {
+        self.toplevels.toggle_toplevel(id, seat);
+    }
+
+    /// Requests closing toplevel `id` via `zwlr_foreign_toplevel_manager_v1`.
+    pub fn close_toplevel(&self, id: u32) {
+        self.toplevels.close_toplevel(id);
     }
 
     fn handle_bar_pointer_event(&mut self, event: &PointerEvent) {
@@ -732,6 +768,82 @@ impl Dispatch<WpFractionalScaleV1, SurfaceRole> for WaylandState {
                 }
             }
         }
+    }
+}
+
+impl Dispatch<ExtWorkspaceManagerV1, ()> for WaylandState {
+    fn event(
+        state: &mut Self,
+        _proxy: &ExtWorkspaceManagerV1,
+        event: ext_workspace_manager_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        state.workspaces.handle_manager_event(event, &mut state.app);
+    }
+
+    event_created_child!(WaylandState, ExtWorkspaceManagerV1, [
+        ext_workspace_manager_v1::EVT_WORKSPACE_GROUP_OPCODE => (ExtWorkspaceGroupHandleV1, ()),
+        ext_workspace_manager_v1::EVT_WORKSPACE_OPCODE => (ExtWorkspaceHandleV1, ()),
+    ]);
+}
+
+impl Dispatch<ExtWorkspaceGroupHandleV1, ()> for WaylandState {
+    fn event(
+        state: &mut Self,
+        proxy: &ExtWorkspaceGroupHandleV1,
+        event: ext_workspace_group_handle_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        state.workspaces.handle_group_event(proxy, event);
+    }
+}
+
+impl Dispatch<ExtWorkspaceHandleV1, ()> for WaylandState {
+    fn event(
+        state: &mut Self,
+        proxy: &ExtWorkspaceHandleV1,
+        event: ext_workspace_handle_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        state.workspaces.handle_workspace_event(proxy, event);
+    }
+}
+
+impl Dispatch<ZwlrForeignToplevelManagerV1, ()> for WaylandState {
+    fn event(
+        state: &mut Self,
+        _proxy: &ZwlrForeignToplevelManagerV1,
+        event: zwlr_foreign_toplevel_manager_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        state.toplevels.handle_manager_event(event, &mut state.app);
+    }
+
+    event_created_child!(WaylandState, ZwlrForeignToplevelManagerV1, [
+        zwlr_foreign_toplevel_manager_v1::EVT_TOPLEVEL_OPCODE => (ZwlrForeignToplevelHandleV1, ()),
+    ]);
+}
+
+impl Dispatch<ZwlrForeignToplevelHandleV1, ()> for WaylandState {
+    fn event(
+        state: &mut Self,
+        proxy: &ZwlrForeignToplevelHandleV1,
+        event: zwlr_foreign_toplevel_handle_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        state
+            .toplevels
+            .handle_toplevel_event(proxy, event, &mut state.app);
     }
 }
 
