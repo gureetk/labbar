@@ -1,4 +1,7 @@
 pub mod audio;
+pub mod logind;
+pub mod sysfs;
+
 use std::future::Future;
 use std::pin::Pin;
 
