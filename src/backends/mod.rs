@@ -1,3 +1,6 @@
+pub mod audio;
+pub mod logind;
+pub mod sysfs;
 #[cfg(feature = "fedora-test")]
 pub mod wifi_nm;
 
