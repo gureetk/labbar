@@ -9,7 +9,7 @@ use wayland_protocols::wp::{
     viewporter::client::wp_viewport::WpViewport,
 };
 
-use crate::render::{blit_pixmap_to_argb8888, text::TextRenderer};
+use crate::render::{blit_pixmap_to_argb8888, icons::IconCache, text::TextRenderer};
 use crate::state::{AppState, BarHitTarget, Rect};
 use crate::ui::bar_view::{self, BarLayout};
 
@@ -20,6 +20,7 @@ pub struct BarSurface {
     pub fractional_scale: Option<WpFractionalScaleV1>,
     pool: SlotPool,
     pixmap: Option<Pixmap>,
+    icon_cache: IconCache,
     pub width: u32,
     pub height: u32,
     /// Scale stored in Wayland 1/120th units (`120` = 1.0x, `180` = 1.5x, `240` = 2.0x).
@@ -45,6 +46,7 @@ impl BarSurface {
             fractional_scale,
             pool,
             pixmap: None,
+            icon_cache: IconCache::new(),
             width: 0,
             height: initial_height,
             scale_120: 120,
@@ -59,6 +61,18 @@ impl BarSurface {
 
     pub fn scale(&self) -> f32 {
         (self.scale_120 as f32 / 120.0).max(1.0)
+    }
+
+    /// Updates `scale_120` (clamped to `>= 120`) and drops cached rasterized icon pixmaps when it
+    /// changes. Returns `true` when the scale changed.
+    pub fn set_scale_120(&mut self, scale_120: u32) -> bool {
+        let clamped = scale_120.max(120);
+        if self.scale_120 == clamped {
+            return false;
+        }
+        self.scale_120 = clamped;
+        self.icon_cache.clear_pixmaps();
+        true
     }
 
     pub fn physical_size(&self) -> (u32, u32) {
@@ -93,7 +107,14 @@ impl BarSurface {
         };
 
         pixmap.fill(Color::TRANSPARENT);
-        self.layout = bar_view::render_bar(&mut pixmap.as_mut(), text, state, self.width, scale);
+        self.layout = bar_view::render_bar(
+            &mut pixmap.as_mut(),
+            text,
+            &mut self.icon_cache,
+            state,
+            self.width,
+            scale,
+        );
 
         let stride = (phys_w * 4) as i32;
         let (buffer, canvas) = match self.pool.create_buffer(

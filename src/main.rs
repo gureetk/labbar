@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use chrono::Local;
 use labbar::backends::BackendEvent;
+use labbar::scripts;
 use labbar::state::{AppState, PopupKind, UiAction, duration_until_next_minute};
 use labbar::theme::Theme;
 use labbar::wayland::WaylandState;
@@ -37,8 +38,7 @@ async fn main() {
 }
 
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
-    // M1 (PR-1.1) upgrades this to `Theme::load()` reading ~/.config/labbar/theme.toml.
-    let theme = Theme::default();
+    let theme = Theme::load();
     let now = Local::now();
     let app = AppState::new(theme, now);
 
@@ -53,15 +53,18 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // and stable for the entire lifetime of `async_fd`.
     let async_fd =
         unsafe { AsyncFd::register_with_interest(WaylandFd(conn.clone()), Interest::READABLE)? };
-    let (_backend_tx, mut backend_rx) = mpsc::unbounded_channel::<BackendEvent>();
+    let (backend_tx, mut backend_rx) = mpsc::unbounded_channel::<BackendEvent>();
     let mut sigusr1 = signal(SignalKind::user_defined1())?;
+
+    // Query initial `makoctl` Do Not Disturb state without blocking first bar paint.
+    spawn_dnd_query(backend_tx.clone());
 
     let mut clock_deadline = Instant::now() + duration_until_next_minute(&Local::now());
     let mut confirm_deadline: Option<Instant> = None;
 
     loop {
         event_queue.dispatch_pending(&mut wayland)?;
-        process_ui_actions(&mut wayland, &qh, &conn, &mut confirm_deadline);
+        process_ui_actions(&mut wayland, &qh, &conn, &backend_tx, &mut confirm_deadline);
         wayland.render_if_dirty();
 
         if let Err(err) = conn.flush() {
@@ -117,6 +120,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn spawn_dnd_query(backend_tx: mpsc::UnboundedSender<BackendEvent>) {
+    tokio::spawn(async move {
+        let dnd = scripts::query_dnd_state().await;
+        let _ = backend_tx.send(BackendEvent::DndUpdated(dnd));
+    });
+}
+
 async fn wait_optional_deadline(deadline: Option<Instant>) {
     match deadline {
         Some(instant) => tokio::time::sleep_until(instant).await,
@@ -132,6 +142,7 @@ fn process_ui_actions(
     wayland: &mut WaylandState,
     qh: &QueueHandle<WaylandState>,
     conn: &Connection,
+    backend_tx: &mpsc::UnboundedSender<BackendEvent>,
     confirm_deadline: &mut Option<Instant>,
 ) {
     let actions: Vec<UiAction> = std::mem::take(&mut wayland.pending_actions);
@@ -151,12 +162,12 @@ fn process_ui_actions(
             UiAction::SpawnLauncher => {
                 wayland.close_popup();
                 let _ = conn.flush();
-                spawn_detached(&wayland.app.theme.scripts.launcher, &[]);
+                scripts::spawn_detached(&wayland.app.theme.scripts.launcher, &[]);
             }
             UiAction::SpawnNotifications => {
                 wayland.close_popup();
                 let _ = conn.flush();
-                spawn_detached(&wayland.app.theme.scripts.notifications, &[]);
+                scripts::spawn_detached(&wayland.app.theme.scripts.notifications, &[]);
             }
             UiAction::SpawnScript {
                 path,
@@ -167,7 +178,30 @@ fn process_ui_actions(
                     wayland.close_popup();
                     let _ = conn.flush();
                 }
-                spawn_detached(&path, &args);
+                scripts::spawn_detached(&path, &args);
+            }
+            UiAction::ToggleDnd => {
+                let tx = backend_tx.clone();
+                tokio::spawn(async move {
+                    let dnd = scripts::toggle_dnd().await;
+                    let _ = tx.send(BackendEvent::DndUpdated(dnd));
+                });
+            }
+            UiAction::ActivateWorkspace(id) => {
+                wayland.activate_workspace(id);
+            }
+            UiAction::ToggleToplevel(id) => {
+                if let Some(seat) = wayland.primary_seat() {
+                    wayland.toggle_toplevel(id, seat);
+                } else {
+                    log::debug!("cannot toggle toplevel {id}: no wl_seat bound yet");
+                }
+            }
+            UiAction::CloseToplevel(id) => {
+                wayland.close_toplevel(id);
+            }
+            UiAction::RefreshExternalState => {
+                spawn_dnd_query(backend_tx.clone());
             }
             UiAction::ArmConfirm(target) => {
                 wayland.app.armed_confirm = Some(target);
@@ -185,7 +219,7 @@ fn process_ui_actions(
                 }
             }
             other => {
-                log::debug!("unwired milestone action (M1/M2/M3): {other:?}");
+                log::debug!("unwired milestone action (M2/M3): {other:?}");
             }
         }
     }
@@ -283,33 +317,4 @@ fn handle_backend_event(wayland: &mut WaylandState, conn: &Connection, event: Ba
             });
         }
     }
-}
-
-/// Spawns an external command detached and reaps it asynchronously to prevent zombie processes.
-fn spawn_detached(program: &str, args: &[String]) {
-    let expanded = expand_tilde(program);
-    let mut cmd = Command::new(&expanded);
-    cmd.args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    match cmd.spawn() {
-        Ok(mut child) => {
-            tokio::spawn(async move {
-                let _ = child.wait().await;
-            });
-        }
-        Err(err) => {
-            log::warn!("failed to spawn `{expanded}`: {err}");
-        }
-    }
-}
-
-fn expand_tilde(path: &str) -> String {
-    if let Some(rest) = path.strip_prefix("~/") {
-        if let Ok(home) = std::env::var("HOME") {
-            return format!("{home}/{rest}");
-        }
-    }
-    path.to_owned()
 }

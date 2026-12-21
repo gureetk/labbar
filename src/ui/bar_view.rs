@@ -1,7 +1,30 @@
-use tiny_skia::PixmapMut;
+use tiny_skia::{BlendMode, FilterQuality, PixmapMut, PixmapPaint, Transform};
 
-use crate::render::{fill_rounded_rect, text::TextRenderer};
+use crate::render::{fill_rounded_rect, icons::IconCache, text::TextRenderer};
 use crate::state::{AppState, BarHitTarget, Rect};
+
+/// Logical square icon size for taskbar entries (`18×18` logical px per SPEC.md).
+const TASKBAR_ICON_PX: u32 = 18;
+const TASKBAR_ITEM_WIDTH: f32 = 28.0;
+const TASKBAR_ITEM_GAP: f32 = 2.0;
+const WORKSPACE_MIN_WIDTH: f32 = 24.0;
+const WORKSPACE_ITEM_GAP: f32 = 2.0;
+const ITEM_INSET_Y: f32 = 3.0;
+const INNER_PILL_RADIUS: f32 = 7.0;
+const ACTIVE_UNDERLINE_HEIGHT: f32 = 2.0;
+const ACTIVE_UNDERLINE_INSET_X: f32 = 5.0;
+const APPS_ICON_TEXT_GAP: f32 = 5.0;
+
+// Font Awesome 6 Free (Solid) / Brands glyph codepoints.
+const ICON_APPS_GRID: &str = "\u{f009}"; // fa-table-cells-large
+const ICON_WINDOW_FALLBACK: &str = "\u{f2d0}"; // fa-window-maximize
+const ICON_BELL_SLASH: &str = "\u{f1f6}"; // fa-bell-slash
+const ICON_WIFI: &str = "\u{f1eb}"; // fa-wifi
+const ICON_BLUETOOTH: &str = "\u{f294}"; // fa-bluetooth-b (FA6 Brands)
+const ICON_VOLUME: &str = "\u{f028}"; // fa-volume-high
+const ICON_BRIGHTNESS: &str = "\u{f185}"; // fa-sun
+const ICON_BATTERY: &str = "\u{f240}"; // fa-battery-full
+const ICON_SLIDERS: &str = "\u{f1de}"; // fa-sliders
 
 /// Computed hit regions from the latest top bar render pass.
 #[derive(Debug, Default, Clone)]
@@ -20,13 +43,40 @@ impl BarLayout {
     }
 }
 
+/// Updates `app.hovered_bar_target` from `layout.hit_test(x, y)`, setting `app.bar_dirty = true`
+/// strictly when the hovered target changes.
+///
+/// Returns `true` when the hover state changed and dirtied the bar.
+pub fn update_bar_hover(app: &mut AppState, layout: &BarLayout, x: f32, y: f32) -> bool {
+    let hovered = layout.hit_test(x, y).map(|(_, target)| target);
+    if hovered != app.hovered_bar_target {
+        app.hovered_bar_target = hovered;
+        app.bar_dirty = true;
+        true
+    } else {
+        false
+    }
+}
+
+/// Clears `app.hovered_bar_target` on pointer leave, setting `app.bar_dirty = true` only when a
+/// target was previously hovered.
+pub fn clear_bar_hover(app: &mut AppState) -> bool {
+    if app.hovered_bar_target.take().is_some() {
+        app.bar_dirty = true;
+        true
+    } else {
+        false
+    }
+}
+
 /// Renders the floating translucent dark pill top bar and returns updated hit regions.
 ///
-/// Milestone 1 (`PR-1.3`) extends this view with full-color taskbar icons, exact Font Awesome
-/// glyph states, and DND pill polish; Milestone 2 (`PR-2.6`) wires live backend icons/colors.
+/// Live backend coloring for Wi-Fi, Bluetooth, Volume, Brightness, and Battery is wired in
+/// Milestone 2 (`PR-2.6`).
 pub fn render_bar(
     pixmap: &mut PixmapMut<'_>,
     text: &mut TextRenderer,
+    icons: &mut IconCache,
     state: &AppState,
     logical_width: u32,
     scale: f32,
@@ -35,6 +85,11 @@ pub fn render_bar(
     if logical_width == 0 {
         return layout;
     }
+    let scale = if scale.is_finite() {
+        scale.max(0.5)
+    } else {
+        1.0
+    };
 
     let bar = &state.theme.bar;
     let colors = &state.theme.colors;
@@ -42,29 +97,53 @@ pub fn render_bar(
 
     let pill_y = bar.margin_top as f32;
     let pill_h = bar.height as f32;
+    let inner_y = pill_y + ITEM_INSET_Y;
+    let inner_h = (pill_h - ITEM_INSET_Y * 2.0).max(1.0);
     let pill_bg = colors.bg_color().with_alpha(bar.alpha);
     let hover_bg = colors.hover_color();
     let pad_x = bar.pill_padding_x as f32;
     let gap = bar.pill_gap as f32;
 
     // -----------------------------------------------------------------------
-    // Left Zone: Apps pill (+ Workspaces pill if present)
+    // Left Zone: Apps pill -> Workspaces pill -> Taskbar pill (when non-empty)
     // -----------------------------------------------------------------------
     let mut left_x = bar.margin_x as f32;
 
     let apps_label = "Apps";
-    let (apps_tw, _) = text.measure_line(apps_label, &font.family, font.size, false, scale);
-    let apps_rect = Rect::new(left_x, pill_y, apps_tw + pad_x * 2.0, pill_h);
+    let (apps_icon_raw_w, _) =
+        text.measure_line(ICON_APPS_GRID, &font.icon_family, font.size, true, scale);
+    let apps_icon_w = apps_icon_raw_w.max(font.size);
+    let (apps_label_w, _) = text.measure_line(apps_label, &font.family, font.size, false, scale);
+    let apps_w = pad_x * 2.0 + apps_icon_w + APPS_ICON_TEXT_GAP + apps_label_w;
+    let apps_rect = Rect::new(left_x, pill_y, apps_w, pill_h);
     let apps_bg = if state.hovered_bar_target == Some(BarHitTarget::Apps) {
         hover_bg
     } else {
         pill_bg
     };
     fill_rounded_rect(pixmap, apps_rect, bar.pill_radius, apps_bg, scale);
+
+    let apps_icon_rect = Rect::new(left_x + pad_x, pill_y, apps_icon_w, pill_h);
+    text.draw_text_centered(
+        pixmap,
+        ICON_APPS_GRID,
+        apps_icon_rect,
+        &font.icon_family,
+        font.size,
+        true,
+        colors.fg_color(),
+        scale,
+    );
+    let apps_label_rect = Rect::new(
+        apps_icon_rect.x + apps_icon_rect.width + APPS_ICON_TEXT_GAP,
+        pill_y,
+        apps_label_w,
+        pill_h,
+    );
     text.draw_text_centered(
         pixmap,
         apps_label,
-        apps_rect,
+        apps_label_rect,
         &font.family,
         font.size,
         false,
@@ -76,30 +155,53 @@ pub fn render_bar(
 
     if !state.workspaces.is_empty() {
         let ws_pad = bar.workspace_padding_x as f32;
-        let item_w = 24.0;
-        let item_gap = 2.0;
-        let count = state.workspaces.len() as f32;
-        let total_w = ws_pad * 2.0 + count * item_w + (count - 1.0).max(0.0) * item_gap;
-        let ws_pill = Rect::new(left_x, pill_y, total_w, pill_h);
+        let mut ws_widths = Vec::with_capacity(state.workspaces.len());
+        let mut total_items_w = 0.0_f32;
+        for ws in &state.workspaces {
+            let bold = ws.active || ws.urgent;
+            let (tw, _) = text.measure_line(&ws.name, &font.family, font.size, bold, scale);
+            let w = (tw + 12.0).max(WORKSPACE_MIN_WIDTH);
+            total_items_w += w;
+            ws_widths.push(w);
+        }
+        let gaps_w = ((state.workspaces.len().saturating_sub(1)) as f32) * WORKSPACE_ITEM_GAP;
+        let ws_pill = Rect::new(
+            left_x,
+            pill_y,
+            ws_pad * 2.0 + total_items_w + gaps_w,
+            pill_h,
+        );
         fill_rounded_rect(pixmap, ws_pill, bar.pill_radius, pill_bg, scale);
 
         let mut wx = left_x + ws_pad;
-        for ws in &state.workspaces {
-            let item_rect = Rect::new(wx, pill_y + 3.0, item_w, (pill_h - 6.0).max(1.0));
+        for (ws, item_w) in state.workspaces.iter().zip(ws_widths) {
+            let item_rect = Rect::new(wx, inner_y, item_w, inner_h);
             let target = BarHitTarget::Workspace(ws.id);
             let is_hovered = state.hovered_bar_target.as_ref() == Some(&target);
 
-            let text_color = if ws.active {
-                fill_rounded_rect(pixmap, item_rect, 7.0, colors.accent_color(), scale);
-                colors.bg_color()
+            let (bold, text_color) = if ws.active {
+                fill_rounded_rect(
+                    pixmap,
+                    item_rect,
+                    INNER_PILL_RADIUS,
+                    colors.accent_color(),
+                    scale,
+                );
+                (true, colors.bg_color())
             } else if ws.urgent {
-                fill_rounded_rect(pixmap, item_rect, 7.0, colors.red_color(), scale);
-                colors.bg_color()
+                fill_rounded_rect(
+                    pixmap,
+                    item_rect,
+                    INNER_PILL_RADIUS,
+                    colors.red_color(),
+                    scale,
+                );
+                (true, colors.bg_color())
             } else {
                 if is_hovered {
-                    fill_rounded_rect(pixmap, item_rect, 7.0, hover_bg, scale);
+                    fill_rounded_rect(pixmap, item_rect, INNER_PILL_RADIUS, hover_bg, scale);
                 }
-                colors.muted_color()
+                (false, colors.muted_color())
             };
 
             text.draw_text_centered(
@@ -108,17 +210,99 @@ pub fn render_bar(
                 item_rect,
                 &font.family,
                 font.size,
-                ws.active,
+                bold,
                 text_color,
                 scale,
             );
             layout.regions.push((item_rect, target));
-            wx += item_w + item_gap;
+            wx += item_w + WORKSPACE_ITEM_GAP;
+        }
+        left_x += ws_pill.width + gap;
+    }
+
+    if !state.toplevels.is_empty() {
+        let tb_pad = bar.workspace_padding_x as f32;
+        let count = state.toplevels.len() as f32;
+        let tb_w =
+            tb_pad * 2.0 + count * TASKBAR_ITEM_WIDTH + (count - 1.0).max(0.0) * TASKBAR_ITEM_GAP;
+        let tb_pill = Rect::new(left_x, pill_y, tb_w, pill_h);
+        fill_rounded_rect(pixmap, tb_pill, bar.pill_radius, pill_bg, scale);
+
+        let mut tx = left_x + tb_pad;
+        for tl in &state.toplevels {
+            let item_rect = Rect::new(tx, inner_y, TASKBAR_ITEM_WIDTH, inner_h);
+            let target = BarHitTarget::Toplevel(tl.id);
+            let is_hovered = state.hovered_bar_target.as_ref() == Some(&target);
+
+            if tl.activated {
+                fill_rounded_rect(pixmap, item_rect, INNER_PILL_RADIUS, hover_bg, scale);
+                let underline_rect = Rect::new(
+                    item_rect.x + ACTIVE_UNDERLINE_INSET_X,
+                    item_rect.y + item_rect.height - ACTIVE_UNDERLINE_HEIGHT,
+                    (item_rect.width - ACTIVE_UNDERLINE_INSET_X * 2.0).max(1.0),
+                    ACTIVE_UNDERLINE_HEIGHT,
+                );
+                fill_rounded_rect(
+                    pixmap,
+                    underline_rect,
+                    ACTIVE_UNDERLINE_HEIGHT * 0.5,
+                    colors.accent_color(),
+                    scale,
+                );
+            } else if is_hovered {
+                fill_rounded_rect(pixmap, item_rect, INNER_PILL_RADIUS, hover_bg, scale);
+            }
+
+            if let Some(icon) = icons.get_or_load(&tl.app_id, TASKBAR_ICON_PX, scale) {
+                let icon_w = icon.width() as f32;
+                let icon_h = icon.height() as f32;
+                let dst_x =
+                    (item_rect.x * scale + (item_rect.width * scale - icon_w) * 0.5).round() as i32;
+                let dst_y = (item_rect.y * scale + (item_rect.height * scale - icon_h) * 0.5)
+                    .round() as i32;
+                let paint = PixmapPaint {
+                    opacity: if tl.minimized { 0.5 } else { 1.0 },
+                    blend_mode: BlendMode::SourceOver,
+                    quality: FilterQuality::Nearest,
+                };
+                pixmap.draw_pixmap(
+                    dst_x,
+                    dst_y,
+                    icon.as_ref().as_ref(),
+                    &paint,
+                    Transform::identity(),
+                    None,
+                );
+            } else {
+                let base_color = if tl.activated {
+                    colors.fg_color()
+                } else {
+                    colors.muted_color()
+                };
+                let glyph_color = if tl.minimized {
+                    base_color.with_alpha(0.5)
+                } else {
+                    base_color
+                };
+                text.draw_text_centered(
+                    pixmap,
+                    ICON_WINDOW_FALLBACK,
+                    item_rect,
+                    &font.icon_family,
+                    font.size,
+                    true,
+                    glyph_color,
+                    scale,
+                );
+            }
+
+            layout.regions.push((item_rect, target));
+            tx += TASKBAR_ITEM_WIDTH + TASKBAR_ITEM_GAP;
         }
     }
 
     // -----------------------------------------------------------------------
-    // Center Zone: Clock pill (+ DND pill when active)
+    // Center Zone: Clock pill (+ DND pill immediately to its right when active)
     // -----------------------------------------------------------------------
     let (clock_tw, _) = text.measure_line(&state.clock_text, &font.family, font.size, false, scale);
     let clock_w = clock_tw + pad_x * 2.0;
@@ -143,7 +327,10 @@ pub fn render_bar(
     layout.regions.push((clock_rect, BarHitTarget::Clock));
 
     if state.dnd_active {
-        let dnd_rect = Rect::new(clock_rect.x + clock_rect.width + gap, pill_y, 32.0, pill_h);
+        let (dnd_tw, _) =
+            text.measure_line(ICON_BELL_SLASH, &font.icon_family, font.size, true, scale);
+        let dnd_w = (dnd_tw.max(font.size) + pad_x * 2.0).max(pill_h);
+        let dnd_rect = Rect::new(clock_rect.x + clock_rect.width + gap, pill_y, dnd_w, pill_h);
         let dnd_bg = if state.hovered_bar_target == Some(BarHitTarget::Dnd) {
             hover_bg
         } else {
@@ -152,10 +339,10 @@ pub fn render_bar(
         fill_rounded_rect(pixmap, dnd_rect, bar.pill_radius, dnd_bg, scale);
         text.draw_text_centered(
             pixmap,
-            "DND",
+            ICON_BELL_SLASH,
             dnd_rect,
-            &font.family,
-            font.size - 2.0,
+            &font.icon_family,
+            font.size,
             true,
             colors.amber_color(),
             scale,
@@ -166,9 +353,8 @@ pub fn render_bar(
     // -----------------------------------------------------------------------
     // Right Zone: Unified Status Cluster pill + Sliders (Control Center) pill
     // -----------------------------------------------------------------------
-    let sliders_label = "CC";
-    let (sl_tw, _) = text.measure_line(sliders_label, &font.family, font.size, false, scale);
-    let sliders_w = (sl_tw + pad_x * 2.0).max(34.0);
+    let (sl_tw, _) = text.measure_line(ICON_SLIDERS, &font.icon_family, font.size, true, scale);
+    let sliders_w = (sl_tw.max(font.size) + pad_x * 2.0).max(pill_h);
     let sliders_x = (logical_width as f32 - bar.margin_x as f32 - sliders_w).max(0.0);
     let sliders_rect = Rect::new(sliders_x, pill_y, sliders_w, pill_h);
     let sliders_bg = if state.hovered_bar_target == Some(BarHitTarget::ControlCenter) {
@@ -179,11 +365,11 @@ pub fn render_bar(
     fill_rounded_rect(pixmap, sliders_rect, bar.pill_radius, sliders_bg, scale);
     text.draw_text_centered(
         pixmap,
-        sliders_label,
+        ICON_SLIDERS,
         sliders_rect,
-        &font.family,
+        &font.icon_family,
         font.size,
-        false,
+        true,
         colors.fg_color(),
         scale,
     );
@@ -192,21 +378,25 @@ pub fn render_bar(
         .push((sliders_rect, BarHitTarget::ControlCenter));
 
     let item_pad = bar.cluster_item_padding_x as f32;
-    let cluster_items: [(&str, BarHitTarget); 5] = [
-        ("WiFi", BarHitTarget::Wifi),
-        ("BT", BarHitTarget::Bluetooth),
-        ("Vol", BarHitTarget::Volume),
-        ("Bri", BarHitTarget::Brightness),
-        ("Bat", BarHitTarget::Battery),
+    let cluster_items: [(&str, &str, BarHitTarget); 5] = [
+        (ICON_WIFI, &font.icon_family, BarHitTarget::Wifi),
+        (
+            ICON_BLUETOOTH,
+            &font.brand_icon_family,
+            BarHitTarget::Bluetooth,
+        ),
+        (ICON_VOLUME, &font.icon_family, BarHitTarget::Volume),
+        (ICON_BRIGHTNESS, &font.icon_family, BarHitTarget::Brightness),
+        (ICON_BATTERY, &font.icon_family, BarHitTarget::Battery),
     ];
 
     let mut measured = Vec::with_capacity(cluster_items.len());
     let mut cluster_w = 0.0_f32;
-    for (label, target) in cluster_items {
-        let (tw, _) = text.measure_line(label, &font.family, font.size - 1.0, false, scale);
-        let w = tw + item_pad * 2.0;
+    for (glyph, family, target) in cluster_items {
+        let (tw, _) = text.measure_line(glyph, family, font.size, true, scale);
+        let w = tw.max(font.size) + item_pad * 2.0;
         cluster_w += w;
-        measured.push((label, target, w));
+        measured.push((glyph, family, target, w));
     }
 
     let cluster_x = (sliders_rect.x - gap - cluster_w).max(0.0);
@@ -214,20 +404,19 @@ pub fn render_bar(
     fill_rounded_rect(pixmap, cluster_rect, bar.pill_radius, pill_bg, scale);
 
     let mut cx = cluster_x;
-    for (label, target, w) in measured {
+    for (glyph, family, target, w) in measured {
         let item_rect = Rect::new(cx, pill_y, w, pill_h);
-        if state.hovered_bar_target.as_ref() == Some(&target) {
+        let is_hovered = state.hovered_bar_target.as_ref() == Some(&target);
+        if is_hovered {
             fill_rounded_rect(pixmap, item_rect, bar.pill_radius, hover_bg, scale);
         }
+        let icon_color = if is_hovered {
+            colors.fg_color()
+        } else {
+            colors.muted_color()
+        };
         text.draw_text_centered(
-            pixmap,
-            label,
-            item_rect,
-            &font.family,
-            font.size - 1.0,
-            false,
-            colors.muted_color(),
-            scale,
+            pixmap, glyph, item_rect, family, font.size, true, icon_color, scale,
         );
         layout.regions.push((item_rect, target));
         cx += w;
@@ -242,44 +431,407 @@ mod tests {
     use tiny_skia::Pixmap;
 
     use super::*;
+    use crate::state::{ToplevelInfo, WorkspaceInfo};
     use crate::theme::Theme;
+
+    fn rects_overlap(a: Rect, b: Rect) -> bool {
+        a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y
+    }
+
+    fn assert_no_overlaps(layout: &BarLayout) {
+        for i in 0..layout.regions.len() {
+            for j in (i + 1)..layout.regions.len() {
+                let (ra, ta) = &layout.regions[i];
+                let (rb, tb) = &layout.regions[j];
+                assert!(
+                    !rects_overlap(*ra, *rb),
+                    "hit regions overlap: {ta:?} ({ra:?}) and {tb:?} ({rb:?})"
+                );
+            }
+        }
+    }
+
+    fn find_region(layout: &BarLayout, target: &BarHitTarget) -> Rect {
+        layout
+            .regions
+            .iter()
+            .find(|(_, t)| t == target)
+            .unwrap_or_else(|| panic!("missing hit target {target:?}"))
+            .0
+    }
+
+    fn sample_rgba(pixmap: &Pixmap, x: u32, y: u32) -> (u8, u8, u8, u8) {
+        let p = pixmap.pixel(x, y).expect("pixel inside pixmap");
+        (p.red(), p.green(), p.blue(), p.alpha())
+    }
 
     #[test]
     fn bar_layout_places_left_center_right_hit_targets() {
         let state = AppState::new(Theme::default(), Local::now());
         let mut pixmap = Pixmap::new(1280, 36).unwrap();
         let mut text = TextRenderer::new();
+        let mut icons = IconCache::new();
 
-        let layout = render_bar(&mut pixmap.as_mut(), &mut text, &state, 1280, 1.0);
+        let layout = render_bar(
+            &mut pixmap.as_mut(),
+            &mut text,
+            &mut icons,
+            &state,
+            1280,
+            1.0,
+        );
+        assert_no_overlaps(&layout);
 
         // Apps is on the far left
-        let apps = layout
-            .regions
-            .iter()
-            .find(|(_, t)| *t == BarHitTarget::Apps)
-            .expect("Apps target missing");
-        assert_eq!(apps.0.x, 8.0);
-        assert_eq!(apps.0.y, 6.0);
-        assert_eq!(apps.0.height, 30.0);
+        let apps = find_region(&layout, &BarHitTarget::Apps);
+        assert_eq!(apps.x, 8.0);
+        assert_eq!(apps.y, 6.0);
+        assert_eq!(apps.height, 30.0);
 
         // Clock is centered horizontally
-        let clock = layout
-            .regions
-            .iter()
-            .find(|(_, t)| *t == BarHitTarget::Clock)
-            .expect("Clock target missing");
-        let clock_center = clock.0.x + clock.0.width * 0.5;
+        let clock = find_region(&layout, &BarHitTarget::Clock);
+        let clock_center = clock.x + clock.width * 0.5;
         assert!((clock_center - 640.0).abs() <= 1.0);
 
         // DND is hidden when inactive
         assert!(!layout.regions.iter().any(|(_, t)| *t == BarHitTarget::Dnd));
 
+        // All 5 right-cluster targets exist left-to-right before Sliders pill
+        let ordered = [
+            BarHitTarget::Wifi,
+            BarHitTarget::Bluetooth,
+            BarHitTarget::Volume,
+            BarHitTarget::Brightness,
+            BarHitTarget::Battery,
+            BarHitTarget::ControlCenter,
+        ];
+        for pair in ordered.windows(2) {
+            let left = find_region(&layout, &pair[0]);
+            let right = find_region(&layout, &pair[1]);
+            assert!(
+                left.x + left.width <= right.x + 0.01,
+                "{:?} should be left of {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+
         // Control Center sliders pill sits 8px from right edge
-        let cc = layout
+        let cc = find_region(&layout, &BarHitTarget::ControlCenter);
+        assert!(((cc.x + cc.width) - (1280.0 - 8.0)).abs() <= 1.0);
+    }
+
+    #[test]
+    fn taskbar_collapses_when_empty_and_emits_regions_when_populated() {
+        let mut state = AppState::new(Theme::default(), Local::now());
+        let mut pixmap = Pixmap::new(1280, 36).unwrap();
+        let mut text = TextRenderer::new();
+        let mut icons = IconCache::new();
+
+        // Empty toplevels => zero taskbar hit regions and transparent area next to Apps.
+        let empty_layout = render_bar(
+            &mut pixmap.as_mut(),
+            &mut text,
+            &mut icons,
+            &state,
+            1280,
+            1.0,
+        );
+        assert_eq!(
+            empty_layout
+                .regions
+                .iter()
+                .filter(|(_, t)| matches!(t, BarHitTarget::Toplevel(_)))
+                .count(),
+            0
+        );
+        let apps = find_region(&empty_layout, &BarHitTarget::Apps);
+        let probe_x = (apps.x + apps.width + state.theme.bar.pill_gap as f32 + 10.0) as u32;
+        assert_eq!(sample_rgba(&pixmap, probe_x, 20).3, 0);
+
+        // Populated toplevels => N regions in order, active gets coral underline.
+        state.toplevels = vec![
+            ToplevelInfo {
+                id: 10,
+                app_id: "labbar-missing-icon-a".into(),
+                title: "Normal".into(),
+                activated: false,
+                minimized: false,
+            },
+            ToplevelInfo {
+                id: 20,
+                app_id: "labbar-missing-icon-b".into(),
+                title: "Active".into(),
+                activated: true,
+                minimized: false,
+            },
+            ToplevelInfo {
+                id: 30,
+                app_id: "labbar-missing-icon-c".into(),
+                title: "Minimized".into(),
+                activated: false,
+                minimized: true,
+            },
+        ];
+        pixmap.fill(tiny_skia::Color::TRANSPARENT);
+        let filled_layout = render_bar(
+            &mut pixmap.as_mut(),
+            &mut text,
+            &mut icons,
+            &state,
+            1280,
+            1.0,
+        );
+        assert_no_overlaps(&filled_layout);
+
+        let tl_ids: Vec<u32> = filled_layout
             .regions
             .iter()
-            .find(|(_, t)| *t == BarHitTarget::ControlCenter)
-            .expect("ControlCenter target missing");
-        assert!(((cc.0.x + cc.0.width) - (1280.0 - 8.0)).abs() <= 1.0);
+            .filter_map(|(_, t)| match t {
+                BarHitTarget::Toplevel(id) => Some(*id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tl_ids, vec![10, 20, 30]);
+
+        let active_rect = find_region(&filled_layout, &BarHitTarget::Toplevel(20));
+        assert!(
+            active_rect.x
+                >= apps.x
+                    + apps.width
+                    + state.theme.bar.pill_gap as f32
+                    + state.theme.bar.workspace_padding_x as f32
+        );
+        // Active taskbar pill shows solid coral (#ff7f6b) 2px bottom underline.
+        let underline_x = (active_rect.x + active_rect.width * 0.5) as u32;
+        let underline_y = (active_rect.y + active_rect.height - 1.0) as u32;
+        assert_eq!(
+            sample_rgba(&pixmap, underline_x, underline_y),
+            (0xff, 0x7f, 0x6b, 0xff)
+        );
+        // Active taskbar pill background above the icon uses hover (#2a2c3a).
+        let bg_y = (active_rect.y + 1.0) as u32;
+        assert_eq!(
+            sample_rgba(&pixmap, underline_x, bg_y),
+            (0x2a, 0x2c, 0x3a, 0xff)
+        );
+    }
+
+    #[test]
+    fn dnd_pill_is_conditional_on_dnd_active() {
+        let mut state = AppState::new(Theme::default(), Local::now());
+        let mut pixmap = Pixmap::new(1280, 36).unwrap();
+        let mut text = TextRenderer::new();
+        let mut icons = IconCache::new();
+
+        let off_layout = render_bar(
+            &mut pixmap.as_mut(),
+            &mut text,
+            &mut icons,
+            &state,
+            1280,
+            1.0,
+        );
+        assert_eq!(
+            off_layout
+                .regions
+                .iter()
+                .filter(|(_, t)| *t == BarHitTarget::Dnd)
+                .count(),
+            0
+        );
+        let clock_off = find_region(&off_layout, &BarHitTarget::Clock);
+        let after_clock_x = (clock_off.x + clock_off.width + 12.0) as u32;
+        assert_eq!(sample_rgba(&pixmap, after_clock_x, 20).3, 0);
+
+        state.dnd_active = true;
+        pixmap.fill(tiny_skia::Color::TRANSPARENT);
+        let on_layout = render_bar(
+            &mut pixmap.as_mut(),
+            &mut text,
+            &mut icons,
+            &state,
+            1280,
+            1.0,
+        );
+        assert_no_overlaps(&on_layout);
+
+        let dnd_hits: Vec<Rect> = on_layout
+            .regions
+            .iter()
+            .filter_map(|(r, t)| (*t == BarHitTarget::Dnd).then_some(*r))
+            .collect();
+        assert_eq!(dnd_hits.len(), 1);
+
+        let clock_on = find_region(&on_layout, &BarHitTarget::Clock);
+        let dnd_rect = dnd_hits[0];
+        assert_eq!(
+            dnd_rect.x,
+            clock_on.x + clock_on.width + state.theme.bar.pill_gap as f32
+        );
+        assert_eq!(dnd_rect.y, state.theme.bar.margin_top as f32);
+        assert_eq!(dnd_rect.height, state.theme.bar.height as f32);
+    }
+
+    #[test]
+    fn workspace_active_and_urgent_pills_are_present_and_non_overlapping() {
+        let mut state = AppState::new(Theme::default(), Local::now());
+        state.workspaces = vec![
+            WorkspaceInfo {
+                id: 1,
+                name: "1".into(),
+                active: false,
+                urgent: false,
+                hidden: false,
+                coordinates: vec![0],
+            },
+            WorkspaceInfo {
+                id: 2,
+                name: "2".into(),
+                active: true,
+                urgent: false,
+                hidden: false,
+                coordinates: vec![1],
+            },
+            WorkspaceInfo {
+                id: 3,
+                name: "3".into(),
+                active: false,
+                urgent: true,
+                hidden: false,
+                coordinates: vec![2],
+            },
+            WorkspaceInfo {
+                id: 4,
+                name: "4".into(),
+                active: false,
+                urgent: false,
+                hidden: false,
+                coordinates: vec![3],
+            },
+        ];
+        state.toplevels = vec![ToplevelInfo {
+            id: 99,
+            app_id: "labbar-missing-icon-ws".into(),
+            title: "Window".into(),
+            activated: false,
+            minimized: false,
+        }];
+
+        let mut pixmap = Pixmap::new(1280, 36).unwrap();
+        let mut text = TextRenderer::new();
+        let mut icons = IconCache::new();
+        let layout = render_bar(
+            &mut pixmap.as_mut(),
+            &mut text,
+            &mut icons,
+            &state,
+            1280,
+            1.0,
+        );
+        assert_no_overlaps(&layout);
+
+        for id in 1..=4 {
+            let _ = find_region(&layout, &BarHitTarget::Workspace(id));
+        }
+
+        let active_ws = find_region(&layout, &BarHitTarget::Workspace(2));
+        let urgent_ws = find_region(&layout, &BarHitTarget::Workspace(3));
+        let tl = find_region(&layout, &BarHitTarget::Toplevel(99));
+        assert!(urgent_ws.x + urgent_ws.width < tl.x);
+
+        // Active workspace pill is coral (#ff7f6b); urgent workspace pill is red (#f7768e).
+        assert_eq!(
+            sample_rgba(
+                &pixmap,
+                (active_ws.x + active_ws.width * 0.5) as u32,
+                (active_ws.y + 2.0) as u32
+            ),
+            (0xff, 0x7f, 0x6b, 0xff)
+        );
+        assert_eq!(
+            sample_rgba(
+                &pixmap,
+                (urgent_ws.x + urgent_ws.width * 0.5) as u32,
+                (urgent_ws.y + 2.0) as u32
+            ),
+            (0xf7, 0x76, 0x8e, 0xff)
+        );
+    }
+
+    #[test]
+    fn hover_diff_suppresses_dirty_flag_on_unchanged_target() {
+        let mut state = AppState::new(Theme::default(), Local::now());
+        let mut pixmap = Pixmap::new(1280, 36).unwrap();
+        let mut text = TextRenderer::new();
+        let mut icons = IconCache::new();
+        let layout = render_bar(
+            &mut pixmap.as_mut(),
+            &mut text,
+            &mut icons,
+            &state,
+            1280,
+            1.0,
+        );
+
+        let apps = find_region(&layout, &BarHitTarget::Apps);
+        let clock = find_region(&layout, &BarHitTarget::Clock);
+
+        state.bar_dirty = false;
+        assert!(update_bar_hover(
+            &mut state,
+            &layout,
+            apps.x + 2.0,
+            apps.y + 10.0
+        ));
+        assert_eq!(state.hovered_bar_target, Some(BarHitTarget::Apps));
+        assert!(state.bar_dirty);
+
+        // Moving inside the exact same Apps pill must not dirty the bar.
+        state.bar_dirty = false;
+        assert!(!update_bar_hover(
+            &mut state,
+            &layout,
+            apps.x + apps.width - 2.0,
+            apps.y + 15.0
+        ));
+        assert_eq!(state.hovered_bar_target, Some(BarHitTarget::Apps));
+        assert!(!state.bar_dirty);
+
+        // Moving to a different hit target dirties once.
+        assert!(update_bar_hover(
+            &mut state,
+            &layout,
+            clock.x + clock.width * 0.5,
+            clock.y + 10.0
+        ));
+        assert_eq!(state.hovered_bar_target, Some(BarHitTarget::Clock));
+        assert!(state.bar_dirty);
+
+        // Moving to transparent background clears hover and dirties once.
+        state.bar_dirty = false;
+        assert!(update_bar_hover(&mut state, &layout, 1.0, 1.0));
+        assert_eq!(state.hovered_bar_target, None);
+        assert!(state.bar_dirty);
+
+        // Continuing to move over empty space stays clean.
+        state.bar_dirty = false;
+        assert!(!update_bar_hover(&mut state, &layout, 2.0, 2.0));
+        assert!(!state.bar_dirty);
+
+        // clear_bar_hover only dirties when transitioning from Some -> None.
+        assert!(!clear_bar_hover(&mut state));
+        assert!(!state.bar_dirty);
+
+        assert!(update_bar_hover(
+            &mut state,
+            &layout,
+            apps.x + 5.0,
+            apps.y + 5.0
+        ));
+        state.bar_dirty = false;
+        assert!(clear_bar_hover(&mut state));
+        assert_eq!(state.hovered_bar_target, None);
+        assert!(state.bar_dirty);
     }
 }
