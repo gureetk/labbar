@@ -1,6 +1,8 @@
 pub mod audio_popup;
 pub mod bar_view;
+pub mod bt_popup;
 pub mod widgets;
+pub mod wifi_popup;
 
 use tiny_skia::PixmapMut;
 
@@ -71,6 +73,8 @@ pub trait PopupView {
 /// Milestone 3 PRs (`PR-3.2`–`PR-3.5`) replace each arm with the full popover implementation.
 pub fn create_popup_view(kind: PopupKind) -> Box<dyn PopupView> {
     match kind {
+        PopupKind::Wifi => Box::new(wifi_popup::WifiPopup::new()),
+        PopupKind::Bluetooth => Box::new(bt_popup::BluetoothPopup::new()),
         PopupKind::Audio => Box::new(audio_popup::AudioPopup::new()),
         other => Box::new(PlaceholderPopup::new(other)),
     }
