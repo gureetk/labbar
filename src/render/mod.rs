@@ -1,3 +1,4 @@
+pub mod icons;
 pub mod text;
 
 use tiny_skia::{

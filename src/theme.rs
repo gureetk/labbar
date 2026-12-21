@@ -1,3 +1,6 @@
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+
 use serde::{Deserialize, Serialize};
 use tiny_skia::Color;
 
@@ -14,6 +17,41 @@ pub struct Theme {
 }
 
 impl Theme {
+    /// Loads theme overrides from `$XDG_CONFIG_HOME/labbar/theme.toml`, falling back to
+    /// `$HOME/.config/labbar/theme.toml` and then compiled-in defaults.
+    pub fn load() -> Self {
+        let Some(path) = default_config_path_from(
+            std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+            std::env::var_os("HOME").as_deref(),
+        ) else {
+            return Self::default();
+        };
+        Self::load_from_path(&path)
+    }
+
+    /// Loads theme overrides from `path`, falling back to [`Theme::default`].
+    ///
+    /// Missing files return defaults silently; unreadable files and malformed TOML log a warning
+    /// via `log::warn!` and never panic.
+    pub fn load_from_path(path: &Path) -> Self {
+        let contents = match std::fs::read_to_string(path) {
+            Ok(contents) => contents,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Self::default(),
+            Err(err) => {
+                log::warn!("failed to read theme config `{}`: {err}", path.display());
+                return Self::default();
+            }
+        };
+
+        match toml::from_str::<Self>(&contents) {
+            Ok(theme) => theme,
+            Err(err) => {
+                log::warn!("failed to parse theme config `{}`: {err}", path.display());
+                Self::default()
+            }
+        }
+    }
+
     /// Logical exclusive zone reserved at the top edge (`pill height + top margin`).
     pub fn exclusive_zone(&self) -> u32 {
         self.bar.height.saturating_add(self.bar.margin_top)
@@ -23,6 +61,21 @@ impl Theme {
     pub fn bar_surface_height(&self) -> u32 {
         self.exclusive_zone()
     }
+}
+
+fn default_config_path_from(
+    xdg_config_home: Option<&OsStr>,
+    home: Option<&OsStr>,
+) -> Option<PathBuf> {
+    if let Some(dir) = xdg_config_home.filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(dir).join("labbar").join("theme.toml"));
+    }
+    home.filter(|v| !v.is_empty()).map(|dir| {
+        PathBuf::from(dir)
+            .join(".config")
+            .join("labbar")
+            .join("theme.toml")
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -169,6 +222,39 @@ impl Default for ScriptsConfig {
     }
 }
 
+impl ScriptsConfig {
+    /// Returns a copy with leading `~/` expanded in every script path via `$HOME`.
+    pub fn expanded(&self) -> Self {
+        Self {
+            launcher: expand_tilde(&self.launcher),
+            notifications: expand_tilde(&self.notifications),
+            osd: expand_tilde(&self.osd),
+            screenshot: expand_tilde(&self.screenshot),
+            scale: expand_tilde(&self.scale),
+            keybinds: expand_tilde(&self.keybinds),
+            lock: expand_tilde(&self.lock),
+        }
+    }
+}
+
+/// Expands a leading `~/` prefix using `$HOME`.
+///
+/// Paths without a leading `~/` (or when `$HOME` is unset/empty) are returned unchanged.
+pub fn expand_tilde(path: &str) -> String {
+    let home = std::env::var("HOME").ok();
+    expand_tilde_with_home(path, home.as_deref())
+}
+
+fn expand_tilde_with_home(path: &str, home: Option<&str>) -> String {
+    if let Some(rest) = path.strip_prefix("~/") {
+        if let Some(home) = home.filter(|h| !h.is_empty()) {
+            let base = home.trim_end_matches('/');
+            return format!("{base}/{rest}");
+        }
+    }
+    path.to_owned()
+}
+
 /// Non-premultiplied 8-bit sRGBA color.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RgbaColor {
@@ -254,5 +340,149 @@ mod tests {
         );
         assert_eq!(parse_hex_color("#zzz"), None);
         assert_eq!(parse_hex_color("#12345"), None);
+    }
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "labbar-theme-test-{}-{}-{label}",
+                std::process::id(),
+                id
+            ));
+            std::fs::create_dir_all(&path).expect("create temp dir");
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn load_from_path_missing_returns_default() {
+        let dir = TempDir::new("missing");
+        let missing = dir.path().join("does-not-exist.toml");
+        assert_eq!(Theme::load_from_path(&missing), Theme::default());
+    }
+
+    #[test]
+    fn load_from_path_partial_overrides_preserve_defaults() {
+        let dir = TempDir::new("partial");
+        let file = dir.path().join("theme.toml");
+        std::fs::write(
+            &file,
+            r##"
+[colors]
+accent = "#aabbcc"
+
+[bar]
+height = 42
+
+[scripts]
+osd = "~/bin/my-osd.sh"
+"##,
+        )
+        .expect("write partial theme");
+
+        let loaded = Theme::load_from_path(&file);
+        let mut expected = Theme::default();
+        expected.colors.accent = "#aabbcc".to_owned();
+        expected.bar.height = 42;
+        expected.scripts.osd = "~/bin/my-osd.sh".to_owned();
+        assert_eq!(loaded, expected);
+        assert_eq!(loaded.exclusive_zone(), 48);
+        assert_eq!(loaded.colors.bg_color(), Theme::default().colors.bg_color());
+    }
+
+    #[test]
+    fn load_from_path_malformed_falls_back_to_default() {
+        let dir = TempDir::new("malformed");
+        let file = dir.path().join("theme.toml");
+        std::fs::write(&file, "[colors\naccent = \"#ff0000").expect("write malformed theme");
+        assert_eq!(Theme::load_from_path(&file), Theme::default());
+
+        // Type mismatch should also fall back safely without panicking.
+        std::fs::write(&file, "[bar]\nheight = \"tall\"\n").expect("write wrong-type theme");
+        assert_eq!(Theme::load_from_path(&file), Theme::default());
+    }
+
+    #[test]
+    fn load_from_path_directory_falls_back_to_default() {
+        let dir = TempDir::new("isdir");
+        assert_eq!(Theme::load_from_path(dir.path()), Theme::default());
+    }
+
+    #[test]
+    fn default_config_path_prefers_xdg_then_home() {
+        assert_eq!(
+            default_config_path_from(Some(OsStr::new("/tmp/xdg")), Some(OsStr::new("/home/u"))),
+            Some(PathBuf::from("/tmp/xdg/labbar/theme.toml"))
+        );
+        assert_eq!(
+            default_config_path_from(Some(OsStr::new("")), Some(OsStr::new("/home/u"))),
+            Some(PathBuf::from("/home/u/.config/labbar/theme.toml"))
+        );
+        assert_eq!(
+            default_config_path_from(None, Some(OsStr::new("/home/u"))),
+            Some(PathBuf::from("/home/u/.config/labbar/theme.toml"))
+        );
+        assert_eq!(default_config_path_from(None, None), None);
+    }
+
+    #[test]
+    fn expand_tilde_handles_home_and_non_tilde_paths() {
+        assert_eq!(
+            expand_tilde_with_home("~/.config/labwc/scripts/osd.sh", Some("/home/alice")),
+            "/home/alice/.config/labwc/scripts/osd.sh"
+        );
+        assert_eq!(
+            expand_tilde_with_home("~/bin/osd.sh", Some("/home/alice/")),
+            "/home/alice/bin/osd.sh"
+        );
+        assert_eq!(
+            expand_tilde_with_home("~/bin/osd.sh", Some("/")),
+            "/bin/osd.sh"
+        );
+        assert_eq!(expand_tilde_with_home("~/bin/osd.sh", None), "~/bin/osd.sh");
+        assert_eq!(
+            expand_tilde_with_home("~/bin/osd.sh", Some("")),
+            "~/bin/osd.sh"
+        );
+        assert_eq!(
+            expand_tilde_with_home("/usr/bin/fuzzel", Some("/home/alice")),
+            "/usr/bin/fuzzel"
+        );
+        assert_eq!(
+            expand_tilde_with_home("fuzzel", Some("/home/alice")),
+            "fuzzel"
+        );
+        assert_eq!(
+            expand_tilde_with_home("~bob/bin/osd.sh", Some("/home/alice")),
+            "~bob/bin/osd.sh"
+        );
+    }
+
+    #[test]
+    fn scripts_config_expanded_matches_expand_tilde() {
+        let scripts = ScriptsConfig::default();
+        let expanded = scripts.expanded();
+        assert_eq!(expanded.launcher, expand_tilde(&scripts.launcher));
+        assert_eq!(expanded.notifications, expand_tilde(&scripts.notifications));
+        assert_eq!(expanded.osd, expand_tilde(&scripts.osd));
+        assert_eq!(expanded.screenshot, expand_tilde(&scripts.screenshot));
+        assert_eq!(expanded.scale, expand_tilde(&scripts.scale));
+        assert_eq!(expanded.keybinds, expand_tilde(&scripts.keybinds));
+        assert_eq!(expanded.lock, expand_tilde(&scripts.lock));
     }
 }
