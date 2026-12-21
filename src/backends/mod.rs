@@ -1,3 +1,4 @@
+pub mod audio;
 pub mod logind;
 pub mod sysfs;
 
