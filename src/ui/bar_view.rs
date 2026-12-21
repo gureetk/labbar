@@ -1,7 +1,9 @@
 use tiny_skia::{BlendMode, FilterQuality, PixmapMut, PixmapPaint, Transform};
 
+use crate::backends::{BatteryState, BatteryStatus};
 use crate::render::{fill_rounded_rect, icons::IconCache, text::TextRenderer};
 use crate::state::{AppState, BarHitTarget, Rect};
+use crate::theme::{ColorPalette, RgbaColor};
 
 /// Logical square icon size for taskbar entries (`18×18` logical px per SPEC.md).
 const TASKBAR_ICON_PX: u32 = 18;
@@ -14,6 +16,7 @@ const INNER_PILL_RADIUS: f32 = 7.0;
 const ACTIVE_UNDERLINE_HEIGHT: f32 = 2.0;
 const ACTIVE_UNDERLINE_INSET_X: f32 = 5.0;
 const APPS_ICON_TEXT_GAP: f32 = 5.0;
+const CLUSTER_ICON_TEXT_GAP: f32 = 4.0;
 
 // Font Awesome 6 Free (Solid) / Brands glyph codepoints.
 const ICON_APPS_GRID: &str = "\u{f009}"; // fa-table-cells-large
@@ -21,9 +24,15 @@ const ICON_WINDOW_FALLBACK: &str = "\u{f2d0}"; // fa-window-maximize
 const ICON_BELL_SLASH: &str = "\u{f1f6}"; // fa-bell-slash
 const ICON_WIFI: &str = "\u{f1eb}"; // fa-wifi
 const ICON_BLUETOOTH: &str = "\u{f294}"; // fa-bluetooth-b (FA6 Brands)
-const ICON_VOLUME: &str = "\u{f028}"; // fa-volume-high
+const ICON_VOLUME_MUTE: &str = "\u{f6a9}"; // fa-volume-xmark
+const ICON_VOLUME_LOW: &str = "\u{f027}"; // fa-volume-low
+const ICON_VOLUME_HIGH: &str = "\u{f028}"; // fa-volume-high
 const ICON_BRIGHTNESS: &str = "\u{f185}"; // fa-sun
-const ICON_BATTERY: &str = "\u{f240}"; // fa-battery-full
+const ICON_BATTERY_EMPTY: &str = "\u{f244}"; // fa-battery-empty
+const ICON_BATTERY_QUARTER: &str = "\u{f243}"; // fa-battery-quarter
+const ICON_BATTERY_HALF: &str = "\u{f242}"; // fa-battery-half
+const ICON_BATTERY_THREE_QUARTERS: &str = "\u{f241}"; // fa-battery-three-quarters
+const ICON_BATTERY_FULL: &str = "\u{f240}"; // fa-battery-full
 const ICON_SLIDERS: &str = "\u{f1de}"; // fa-sliders
 
 /// Computed hit regions from the latest top bar render pass.
@@ -69,10 +78,45 @@ pub fn clear_bar_hover(app: &mut AppState) -> bool {
     }
 }
 
+/// Selects the Font Awesome speaker glyph and semantic color for the bar Volume item.
+pub fn volume_visual(volume: f32, muted: bool, colors: &ColorPalette) -> (&'static str, RgbaColor) {
+    if muted || !volume.is_finite() || volume <= 0.005 {
+        (ICON_VOLUME_MUTE, colors.muted_color())
+    } else if volume < 0.5 {
+        (ICON_VOLUME_LOW, colors.fg_color())
+    } else {
+        (ICON_VOLUME_HIGH, colors.fg_color())
+    }
+}
+
+/// Selects the 5-level Font Awesome battery glyph, semantic color, and optional percentage label.
+pub fn battery_visual(
+    battery: Option<&BatteryState>,
+    colors: &ColorPalette,
+) -> (&'static str, RgbaColor, Option<String>) {
+    let Some(bat) = battery else {
+        return (ICON_BATTERY_FULL, colors.muted_color(), None);
+    };
+    let pct = bat.percent.min(100);
+    let icon = match pct {
+        0..=10 => ICON_BATTERY_EMPTY,
+        11..=35 => ICON_BATTERY_QUARTER,
+        36..=60 => ICON_BATTERY_HALF,
+        61..=85 => ICON_BATTERY_THREE_QUARTERS,
+        _ => ICON_BATTERY_FULL,
+    };
+    let color = match bat.status {
+        BatteryStatus::Charging | BatteryStatus::Full => colors.green_color(),
+        BatteryStatus::Discharging if pct <= 10 => colors.red_color(),
+        BatteryStatus::Discharging if pct <= 20 => colors.amber_color(),
+        BatteryStatus::Discharging | BatteryStatus::NotCharging | BatteryStatus::Unknown => {
+            colors.fg_color()
+        }
+    };
+    (icon, color, Some(format!("{pct}%")))
+}
+
 /// Renders the floating translucent dark pill top bar and returns updated hit regions.
-///
-/// Live backend coloring for Wi-Fi, Bluetooth, Volume, Brightness, and Battery is wired in
-/// Milestone 2 (`PR-2.6`).
 pub fn render_bar(
     pixmap: &mut PixmapMut<'_>,
     text: &mut TextRenderer,
@@ -377,26 +421,84 @@ pub fn render_bar(
         .regions
         .push((sliders_rect, BarHitTarget::ControlCenter));
 
+    let wifi_color = if state.wifi.powered && state.wifi.connected_ssid.is_some() {
+        colors.fg_color()
+    } else {
+        colors.muted_color()
+    };
+    let bt_color = if state.bluetooth.powered && state.bluetooth.paired.iter().any(|d| d.connected)
+    {
+        colors.fg_color()
+    } else {
+        colors.muted_color()
+    };
+    let (volume_icon, volume_color) =
+        volume_visual(state.audio.sink_volume, state.audio.sink_muted, colors);
+    let brightness_color = if state.display_brightness.is_some() {
+        colors.fg_color()
+    } else {
+        colors.muted_color()
+    };
+    let (battery_icon, battery_color, battery_label) =
+        battery_visual(state.battery.as_ref(), colors);
+
     let item_pad = bar.cluster_item_padding_x as f32;
-    let cluster_items: [(&str, &str, BarHitTarget); 5] = [
-        (ICON_WIFI, &font.icon_family, BarHitTarget::Wifi),
+    let cluster_items: [(&str, &str, RgbaColor, Option<&str>, BarHitTarget); 5] = [
+        (
+            ICON_WIFI,
+            &font.icon_family,
+            wifi_color,
+            None,
+            BarHitTarget::Wifi,
+        ),
         (
             ICON_BLUETOOTH,
             &font.brand_icon_family,
+            bt_color,
+            None,
             BarHitTarget::Bluetooth,
         ),
-        (ICON_VOLUME, &font.icon_family, BarHitTarget::Volume),
-        (ICON_BRIGHTNESS, &font.icon_family, BarHitTarget::Brightness),
-        (ICON_BATTERY, &font.icon_family, BarHitTarget::Battery),
+        (
+            volume_icon,
+            &font.icon_family,
+            volume_color,
+            None,
+            BarHitTarget::Volume,
+        ),
+        (
+            ICON_BRIGHTNESS,
+            &font.icon_family,
+            brightness_color,
+            None,
+            BarHitTarget::Brightness,
+        ),
+        (
+            battery_icon,
+            &font.icon_family,
+            battery_color,
+            battery_label.as_deref(),
+            BarHitTarget::Battery,
+        ),
     ];
 
     let mut measured = Vec::with_capacity(cluster_items.len());
     let mut cluster_w = 0.0_f32;
-    for (glyph, family, target) in cluster_items {
+    for (glyph, family, icon_color, label, target) in cluster_items {
         let (tw, _) = text.measure_line(glyph, family, font.size, true, scale);
-        let w = tw.max(font.size) + item_pad * 2.0;
+        let icon_w = tw.max(font.size);
+        let label_w = label
+            .map(|lbl| {
+                text.measure_line(lbl, &font.family, font.size, false, scale)
+                    .0
+            })
+            .unwrap_or(0.0);
+        let w = if label.is_some() {
+            item_pad * 2.0 + icon_w + CLUSTER_ICON_TEXT_GAP + label_w
+        } else {
+            icon_w + item_pad * 2.0
+        };
         cluster_w += w;
-        measured.push((glyph, family, target, w));
+        measured.push((glyph, family, icon_color, icon_w, label, label_w, target, w));
     }
 
     let cluster_x = (sliders_rect.x - gap - cluster_w).max(0.0);
@@ -404,20 +506,38 @@ pub fn render_bar(
     fill_rounded_rect(pixmap, cluster_rect, bar.pill_radius, pill_bg, scale);
 
     let mut cx = cluster_x;
-    for (glyph, family, target, w) in measured {
+    for (glyph, family, icon_color, icon_w, label, label_w, target, w) in measured {
         let item_rect = Rect::new(cx, pill_y, w, pill_h);
         let is_hovered = state.hovered_bar_target.as_ref() == Some(&target);
         if is_hovered {
             fill_rounded_rect(pixmap, item_rect, bar.pill_radius, hover_bg, scale);
         }
-        let icon_color = if is_hovered {
-            colors.fg_color()
+        if let Some(lbl) = label {
+            let icon_rect = Rect::new(cx + item_pad, pill_y, icon_w, pill_h);
+            text.draw_text_centered(
+                pixmap, glyph, icon_rect, family, font.size, true, icon_color, scale,
+            );
+            let label_rect = Rect::new(
+                icon_rect.x + icon_rect.width + CLUSTER_ICON_TEXT_GAP,
+                pill_y,
+                label_w,
+                pill_h,
+            );
+            text.draw_text_centered(
+                pixmap,
+                lbl,
+                label_rect,
+                &font.family,
+                font.size,
+                false,
+                icon_color,
+                scale,
+            );
         } else {
-            colors.muted_color()
-        };
-        text.draw_text_centered(
-            pixmap, glyph, item_rect, family, font.size, true, icon_color, scale,
-        );
+            text.draw_text_centered(
+                pixmap, glyph, item_rect, family, font.size, true, icon_color, scale,
+            );
+        }
         layout.regions.push((item_rect, target));
         cx += w;
     }
@@ -833,5 +953,171 @@ mod tests {
         assert!(clear_bar_hover(&mut state));
         assert_eq!(state.hovered_bar_target, None);
         assert!(state.bar_dirty);
+    }
+
+    #[test]
+    fn battery_visual_levels_and_semantic_colors() {
+        let colors = ColorPalette::default();
+        let bat = |percent, status| BatteryState {
+            percent,
+            status,
+            watts: None,
+            time_remaining_mins: None,
+        };
+
+        assert_eq!(
+            battery_visual(None, &colors),
+            (ICON_BATTERY_FULL, colors.muted_color(), None)
+        );
+        assert_eq!(
+            battery_visual(Some(&bat(100, BatteryStatus::Full)), &colors),
+            (
+                ICON_BATTERY_FULL,
+                colors.green_color(),
+                Some("100%".to_owned())
+            )
+        );
+        assert_eq!(
+            battery_visual(Some(&bat(50, BatteryStatus::Charging)), &colors),
+            (
+                ICON_BATTERY_HALF,
+                colors.green_color(),
+                Some("50%".to_owned())
+            )
+        );
+        assert_eq!(
+            battery_visual(Some(&bat(10, BatteryStatus::Charging)), &colors),
+            (
+                ICON_BATTERY_EMPTY,
+                colors.green_color(),
+                Some("10%".to_owned())
+            )
+        );
+        assert_eq!(
+            battery_visual(Some(&bat(80, BatteryStatus::NotCharging)), &colors),
+            (
+                ICON_BATTERY_THREE_QUARTERS,
+                colors.fg_color(),
+                Some("80%".to_owned())
+            )
+        );
+        assert_eq!(
+            battery_visual(Some(&bat(100, BatteryStatus::Discharging)), &colors),
+            (
+                ICON_BATTERY_FULL,
+                colors.fg_color(),
+                Some("100%".to_owned())
+            )
+        );
+        assert_eq!(
+            battery_visual(Some(&bat(50, BatteryStatus::Discharging)), &colors),
+            (ICON_BATTERY_HALF, colors.fg_color(), Some("50%".to_owned()))
+        );
+        assert_eq!(
+            battery_visual(Some(&bat(20, BatteryStatus::Discharging)), &colors),
+            (
+                ICON_BATTERY_QUARTER,
+                colors.amber_color(),
+                Some("20%".to_owned())
+            )
+        );
+        assert_eq!(
+            battery_visual(Some(&bat(10, BatteryStatus::Discharging)), &colors),
+            (
+                ICON_BATTERY_EMPTY,
+                colors.red_color(),
+                Some("10%".to_owned())
+            )
+        );
+        assert_eq!(
+            battery_visual(Some(&bat(0, BatteryStatus::Discharging)), &colors),
+            (
+                ICON_BATTERY_EMPTY,
+                colors.red_color(),
+                Some("0%".to_owned())
+            )
+        );
+        assert_eq!(
+            battery_visual(Some(&bat(120, BatteryStatus::Unknown)), &colors),
+            (
+                ICON_BATTERY_FULL,
+                colors.fg_color(),
+                Some("100%".to_owned())
+            )
+        );
+    }
+
+    #[test]
+    fn volume_visual_handles_muted_zero_low_and_high() {
+        let colors = ColorPalette::default();
+        assert_eq!(
+            volume_visual(0.8, true, &colors),
+            (ICON_VOLUME_MUTE, colors.muted_color())
+        );
+        assert_eq!(
+            volume_visual(0.0, false, &colors),
+            (ICON_VOLUME_MUTE, colors.muted_color())
+        );
+        assert_eq!(
+            volume_visual(0.005, false, &colors),
+            (ICON_VOLUME_MUTE, colors.muted_color())
+        );
+        assert_eq!(
+            volume_visual(f32::NAN, false, &colors),
+            (ICON_VOLUME_MUTE, colors.muted_color())
+        );
+        assert_eq!(
+            volume_visual(0.01, false, &colors),
+            (ICON_VOLUME_LOW, colors.fg_color())
+        );
+        assert_eq!(
+            volume_visual(0.49, false, &colors),
+            (ICON_VOLUME_LOW, colors.fg_color())
+        );
+        assert_eq!(
+            volume_visual(0.5, false, &colors),
+            (ICON_VOLUME_HIGH, colors.fg_color())
+        );
+        assert_eq!(
+            volume_visual(1.0, false, &colors),
+            (ICON_VOLUME_HIGH, colors.fg_color())
+        );
+    }
+
+    #[test]
+    fn battery_percentage_widens_cluster_without_overlap() {
+        let mut state = AppState::new(Theme::default(), Local::now());
+        let mut pixmap = Pixmap::new(1280, 36).unwrap();
+        let mut text = TextRenderer::new();
+        let mut icons = IconCache::new();
+
+        let without_bat = render_bar(
+            &mut pixmap.as_mut(),
+            &mut text,
+            &mut icons,
+            &state,
+            1280,
+            1.0,
+        );
+        let bat_rect_none = find_region(&without_bat, &BarHitTarget::Battery);
+
+        state.battery = Some(BatteryState {
+            percent: 84,
+            status: BatteryStatus::Discharging,
+            watts: Some(8.5),
+            time_remaining_mins: Some(240),
+        });
+        pixmap.fill(tiny_skia::Color::TRANSPARENT);
+        let with_bat = render_bar(
+            &mut pixmap.as_mut(),
+            &mut text,
+            &mut icons,
+            &state,
+            1280,
+            1.0,
+        );
+        assert_no_overlaps(&with_bat);
+        let bat_rect_some = find_region(&with_bat, &BarHitTarget::Battery);
+        assert!(bat_rect_some.width > bat_rect_none.width);
     }
 }
