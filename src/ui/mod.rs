@@ -1,4 +1,5 @@
 pub mod bar_view;
+pub mod bt_popup;
 pub mod widgets;
 pub mod wifi_popup;
 
@@ -72,6 +73,7 @@ pub trait PopupView {
 pub fn create_popup_view(kind: PopupKind) -> Box<dyn PopupView> {
     match kind {
         PopupKind::Wifi => Box::new(wifi_popup::WifiPopup::new()),
+        PopupKind::Bluetooth => Box::new(bt_popup::BluetoothPopup::new()),
         other => Box::new(PlaceholderPopup::new(other)),
     }
 }
