@@ -62,6 +62,7 @@ use wayland_protocols_wlr::foreign_toplevel::v1::client::{
 
 use crate::render::text::TextRenderer;
 use crate::state::{AppState, BarHitTarget, PopupKind, Rect, UiAction};
+use crate::ui::bar_view;
 use crate::wayland::{
     bar::BarSurface, popup::ActivePopup, toplevels::ToplevelsState, workspaces::WorkspacesState,
 };
@@ -244,6 +245,11 @@ impl WaylandState {
         self.app.popup_dirty = false;
     }
 
+    /// Returns the primary bound `wl_seat`, if available.
+    pub fn primary_seat(&self) -> Option<&WlSeat> {
+        self.primary_seat.as_ref()
+    }
+
     /// Requests activation of workspace `id` via `ext_workspace_v1` (no-op if absent).
     pub fn activate_workspace(&self, id: u32) {
         self.workspaces.activate_workspace(id);
@@ -263,16 +269,10 @@ impl WaylandState {
         let (x, y) = (event.position.0 as f32, event.position.1 as f32);
         match event.kind {
             PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
-                let hovered = self.bar.hit_test(x, y).map(|(_, target)| target);
-                if hovered != self.app.hovered_bar_target {
-                    self.app.hovered_bar_target = hovered;
-                    self.app.bar_dirty = true;
-                }
+                bar_view::update_bar_hover(&mut self.app, &self.bar.layout, x, y);
             }
             PointerEventKind::Leave { .. } => {
-                if self.app.hovered_bar_target.take().is_some() {
-                    self.app.bar_dirty = true;
-                }
+                bar_view::clear_bar_hover(&mut self.app);
             }
             PointerEventKind::Press { button, serial, .. } => {
                 let Some((rect, target)) = self.bar.hit_test(x, y) else {
@@ -433,8 +433,7 @@ impl CompositorHandler for WaylandState {
             return;
         }
         let scale_120 = (new_factor.max(1) as u32) * 120;
-        if surface == self.bar.wl_surface() && self.bar.scale_120 != scale_120 {
-            self.bar.scale_120 = scale_120;
+        if surface == self.bar.wl_surface() && self.bar.set_scale_120(scale_120) {
             self.app.bar_dirty = true;
         } else if let Some(popup) = self.popup.as_mut() {
             if surface == popup.wl_surface() && popup.scale_120 != scale_120 {
@@ -753,8 +752,7 @@ impl Dispatch<WpFractionalScaleV1, SurfaceRole> for WaylandState {
             let scale_120 = scale.max(120);
             match role {
                 SurfaceRole::Bar => {
-                    if state.bar.scale_120 != scale_120 {
-                        state.bar.scale_120 = scale_120;
+                    if state.bar.set_scale_120(scale_120) {
                         state.app.bar_dirty = true;
                     }
                 }
