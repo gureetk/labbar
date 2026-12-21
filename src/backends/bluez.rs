@@ -8,6 +8,7 @@ use tokio::task::JoinHandle;
 use zbus::fdo::{DBusProxy, ManagedObjects, ObjectManagerProxy};
 use zbus::message::Type as MessageType;
 use zbus::names::InterfaceName;
+use zbus::proxy::CacheProperties;
 use zbus::zvariant::{ObjectPath, OwnedValue, Value};
 use zbus::{Connection, MatchRule, MessageStream};
 
@@ -523,7 +524,10 @@ async fn run_watcher(inner: Arc<BluezInner>) {
             return;
         }
     };
-    let mut owner_stream = match dbus_proxy.receive_name_owner_changed().await {
+    let mut owner_stream = match dbus_proxy
+        .receive_name_owner_changed_with_args(&[(0, BLUEZ_SERVICE)])
+        .await
+    {
         Ok(stream) => stream,
         Err(err) => {
             log::warn!("bluez backend failed to subscribe to NameOwnerChanged: {err}");
@@ -536,7 +540,7 @@ async fn run_watcher(inner: Arc<BluezInner>) {
         .destination(BLUEZ_SERVICE)
         .and_then(|b| b.path(BLUEZ_ROOT_PATH))
     {
-        Ok(builder) => match builder.build().await {
+        Ok(builder) => match builder.cache_properties(CacheProperties::No).build().await {
             Ok(proxy) => proxy,
             Err(err) => {
                 log::warn!("bluez backend failed to build ObjectManagerProxy: {err}");
