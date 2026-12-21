@@ -1,3 +1,5 @@
+pub mod wifi_iwd;
+
 use std::future::Future;
 use std::pin::Pin;
 
