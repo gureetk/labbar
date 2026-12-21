@@ -2,7 +2,7 @@ use tiny_skia::{BlendMode, FilterQuality, PixmapMut, PixmapPaint, Transform};
 
 use crate::backends::{BatteryState, BatteryStatus};
 use crate::render::{fill_rounded_rect, icons::IconCache, text::TextRenderer};
-use crate::state::{AppState, BarHitTarget, Rect};
+use crate::state::{AppState, BarHitTarget, Rect, ToplevelInfo};
 use crate::theme::{ColorPalette, RgbaColor};
 
 /// Logical square icon size for taskbar entries (`18×18` logical px per SPEC.md).
@@ -114,6 +114,29 @@ pub fn battery_visual(
         }
     };
     (icon, color, Some(format!("{pct}%")))
+}
+
+/// Selects up to `max_slots` visible taskbar entries, keeping the activated window visible
+/// even when it lies beyond the overflow cutoff. Returns `(visible_entries, hidden_count)`.
+fn select_visible_toplevels(
+    toplevels: &[ToplevelInfo],
+    max_slots: usize,
+) -> (Vec<&ToplevelInfo>, usize) {
+    if max_slots == 0 || toplevels.is_empty() {
+        return (Vec::new(), toplevels.len());
+    }
+    if toplevels.len() <= max_slots {
+        return (toplevels.iter().collect(), 0);
+    }
+
+    let hidden = toplevels.len() - max_slots;
+    let mut visible: Vec<&ToplevelInfo> = toplevels.iter().take(max_slots).collect();
+    if let Some(active_idx) = toplevels.iter().position(|tl| tl.activated) {
+        if active_idx >= max_slots {
+            visible[max_slots - 1] = &toplevels[active_idx];
+        }
+    }
+    (visible, hidden)
 }
 
 /// Renders the floating translucent dark pill top bar and returns updated hit regions.
@@ -264,94 +287,149 @@ pub fn render_bar(
         left_x += ws_pill.width + gap;
     }
 
+    // Pre-compute the centered clock pill bounds so the left taskbar pill can cap cleanly
+    // before `clock_rect.x - gap` when many windows are open on narrow displays.
+    let (clock_tw, _) = text.measure_line(&state.clock_text, &font.family, font.size, false, scale);
+    let clock_w = clock_tw + pad_x * 2.0;
+    let clock_x = ((logical_width as f32 - clock_w) * 0.5).max(0.0);
+    let clock_rect = Rect::new(clock_x, pill_y, clock_w, pill_h);
+
     if !state.toplevels.is_empty() {
         let tb_pad = bar.workspace_padding_x as f32;
-        let count = state.toplevels.len() as f32;
-        let tb_w =
-            tb_pad * 2.0 + count * TASKBAR_ITEM_WIDTH + (count - 1.0).max(0.0) * TASKBAR_ITEM_GAP;
-        let tb_pill = Rect::new(left_x, pill_y, tb_w, pill_h);
-        fill_rounded_rect(pixmap, tb_pill, bar.pill_radius, pill_bg, scale);
+        let max_tb_w = (clock_rect.x - gap - left_x).max(0.0);
+        let total = state.toplevels.len();
+        let items_width = |count: usize| -> f32 {
+            if count == 0 {
+                0.0
+            } else {
+                tb_pad * 2.0
+                    + (count as f32) * TASKBAR_ITEM_WIDTH
+                    + ((count - 1) as f32) * TASKBAR_ITEM_GAP
+            }
+        };
 
-        let mut tx = left_x + tb_pad;
-        for tl in &state.toplevels {
-            let item_rect = Rect::new(tx, inner_y, TASKBAR_ITEM_WIDTH, inner_h);
-            let target = BarHitTarget::Toplevel(tl.id);
-            let is_hovered = state.hovered_bar_target.as_ref() == Some(&target);
+        let overflow_font_size = (font.size - 1.5).max(9.5);
+        let (max_slots, overflow_badge, tb_w) = if items_width(total) <= max_tb_w {
+            (total, None, items_width(total))
+        } else {
+            let mut chosen: Option<(usize, String, f32, f32)> = None;
+            for slots in (1..total).rev() {
+                let hidden = total - slots;
+                let badge = format!("+{hidden}");
+                let (bw, _) =
+                    text.measure_line(&badge, &font.family, overflow_font_size, false, scale);
+                let badge_w = bw + 6.0;
+                let candidate_w = items_width(slots) + TASKBAR_ITEM_GAP + badge_w;
+                if candidate_w <= max_tb_w {
+                    chosen = Some((slots, badge, badge_w, candidate_w));
+                    break;
+                }
+            }
+            if let Some((slots, badge, badge_w, w)) = chosen {
+                (slots, Some((badge, badge_w)), w)
+            } else if items_width(1) <= max_tb_w {
+                (1, None, items_width(1))
+            } else {
+                (0, None, 0.0)
+            }
+        };
 
-            if tl.activated {
-                fill_rounded_rect(pixmap, item_rect, INNER_PILL_RADIUS, hover_bg, scale);
-                let underline_rect = Rect::new(
-                    item_rect.x + ACTIVE_UNDERLINE_INSET_X,
-                    item_rect.y + item_rect.height - ACTIVE_UNDERLINE_HEIGHT,
-                    (item_rect.width - ACTIVE_UNDERLINE_INSET_X * 2.0).max(1.0),
-                    ACTIVE_UNDERLINE_HEIGHT,
-                );
-                fill_rounded_rect(
-                    pixmap,
-                    underline_rect,
-                    ACTIVE_UNDERLINE_HEIGHT * 0.5,
-                    colors.accent_color(),
-                    scale,
-                );
-            } else if is_hovered {
-                fill_rounded_rect(pixmap, item_rect, INNER_PILL_RADIUS, hover_bg, scale);
+        let (visible_toplevels, _) = select_visible_toplevels(&state.toplevels, max_slots);
+        if !visible_toplevels.is_empty() {
+            let tb_pill = Rect::new(left_x, pill_y, tb_w, pill_h);
+            fill_rounded_rect(pixmap, tb_pill, bar.pill_radius, pill_bg, scale);
+
+            let mut tx = left_x + tb_pad;
+            for tl in visible_toplevels {
+                let item_rect = Rect::new(tx, inner_y, TASKBAR_ITEM_WIDTH, inner_h);
+                let target = BarHitTarget::Toplevel(tl.id);
+                let is_hovered = state.hovered_bar_target.as_ref() == Some(&target);
+
+                if tl.activated {
+                    fill_rounded_rect(pixmap, item_rect, INNER_PILL_RADIUS, hover_bg, scale);
+                    let underline_rect = Rect::new(
+                        item_rect.x + ACTIVE_UNDERLINE_INSET_X,
+                        item_rect.y + item_rect.height - ACTIVE_UNDERLINE_HEIGHT,
+                        (item_rect.width - ACTIVE_UNDERLINE_INSET_X * 2.0).max(1.0),
+                        ACTIVE_UNDERLINE_HEIGHT,
+                    );
+                    fill_rounded_rect(
+                        pixmap,
+                        underline_rect,
+                        ACTIVE_UNDERLINE_HEIGHT * 0.5,
+                        colors.accent_color(),
+                        scale,
+                    );
+                } else if is_hovered {
+                    fill_rounded_rect(pixmap, item_rect, INNER_PILL_RADIUS, hover_bg, scale);
+                }
+
+                if let Some(icon) = icons.get_or_load(&tl.app_id, TASKBAR_ICON_PX, scale) {
+                    let icon_w = icon.width() as f32;
+                    let icon_h = icon.height() as f32;
+                    let dst_x = (item_rect.x * scale + (item_rect.width * scale - icon_w) * 0.5)
+                        .round() as i32;
+                    let dst_y = (item_rect.y * scale + (item_rect.height * scale - icon_h) * 0.5)
+                        .round() as i32;
+                    let paint = PixmapPaint {
+                        opacity: if tl.minimized { 0.5 } else { 1.0 },
+                        blend_mode: BlendMode::SourceOver,
+                        quality: FilterQuality::Nearest,
+                    };
+                    pixmap.draw_pixmap(
+                        dst_x,
+                        dst_y,
+                        icon.as_ref().as_ref(),
+                        &paint,
+                        Transform::identity(),
+                        None,
+                    );
+                } else {
+                    let base_color = if tl.activated {
+                        colors.fg_color()
+                    } else {
+                        colors.muted_color()
+                    };
+                    let glyph_color = if tl.minimized {
+                        base_color.with_alpha(0.5)
+                    } else {
+                        base_color
+                    };
+                    text.draw_text_centered(
+                        pixmap,
+                        ICON_WINDOW_FALLBACK,
+                        item_rect,
+                        &font.icon_family,
+                        font.size,
+                        true,
+                        glyph_color,
+                        scale,
+                    );
+                }
+
+                layout.regions.push((item_rect, target));
+                tx += TASKBAR_ITEM_WIDTH + TASKBAR_ITEM_GAP;
             }
 
-            if let Some(icon) = icons.get_or_load(&tl.app_id, TASKBAR_ICON_PX, scale) {
-                let icon_w = icon.width() as f32;
-                let icon_h = icon.height() as f32;
-                let dst_x =
-                    (item_rect.x * scale + (item_rect.width * scale - icon_w) * 0.5).round() as i32;
-                let dst_y = (item_rect.y * scale + (item_rect.height * scale - icon_h) * 0.5)
-                    .round() as i32;
-                let paint = PixmapPaint {
-                    opacity: if tl.minimized { 0.5 } else { 1.0 },
-                    blend_mode: BlendMode::SourceOver,
-                    quality: FilterQuality::Nearest,
-                };
-                pixmap.draw_pixmap(
-                    dst_x,
-                    dst_y,
-                    icon.as_ref().as_ref(),
-                    &paint,
-                    Transform::identity(),
-                    None,
-                );
-            } else {
-                let base_color = if tl.activated {
-                    colors.fg_color()
-                } else {
-                    colors.muted_color()
-                };
-                let glyph_color = if tl.minimized {
-                    base_color.with_alpha(0.5)
-                } else {
-                    base_color
-                };
+            if let Some((badge, badge_w)) = overflow_badge {
+                let badge_rect = Rect::new(tx, inner_y, badge_w, inner_h);
                 text.draw_text_centered(
                     pixmap,
-                    ICON_WINDOW_FALLBACK,
-                    item_rect,
-                    &font.icon_family,
-                    font.size,
-                    true,
-                    glyph_color,
+                    &badge,
+                    badge_rect,
+                    &font.family,
+                    overflow_font_size,
+                    false,
+                    colors.muted_color(),
                     scale,
                 );
             }
-
-            layout.regions.push((item_rect, target));
-            tx += TASKBAR_ITEM_WIDTH + TASKBAR_ITEM_GAP;
         }
     }
 
     // -----------------------------------------------------------------------
     // Center Zone: Clock pill (+ DND pill immediately to its right when active)
     // -----------------------------------------------------------------------
-    let (clock_tw, _) = text.measure_line(&state.clock_text, &font.family, font.size, false, scale);
-    let clock_w = clock_tw + pad_x * 2.0;
-    let clock_x = ((logical_width as f32 - clock_w) * 0.5).max(0.0);
-    let clock_rect = Rect::new(clock_x, pill_y, clock_w, pill_h);
     let clock_bg = if state.hovered_bar_target == Some(BarHitTarget::Clock) {
         hover_bg
     } else {
@@ -1119,5 +1197,141 @@ mod tests {
         assert_no_overlaps(&with_bat);
         let bat_rect_some = find_region(&with_bat, &BarHitTarget::Battery);
         assert!(bat_rect_some.width > bat_rect_none.width);
+    }
+
+    #[test]
+    fn select_visible_toplevels_preserves_active_window_when_capped() {
+        let windows: Vec<ToplevelInfo> = (0..10)
+            .map(|i| ToplevelInfo {
+                id: i,
+                app_id: format!("app-{i}"),
+                title: format!("Window {i}"),
+                activated: i == 8,
+                minimized: false,
+            })
+            .collect();
+
+        let (vis, hidden) = select_visible_toplevels(&windows, 4);
+        assert_eq!(hidden, 6);
+        let ids: Vec<u32> = vis.into_iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![0, 1, 2, 8]);
+
+        let (empty, hidden_all) = select_visible_toplevels(&windows, 0);
+        assert!(empty.is_empty());
+        assert_eq!(hidden_all, 10);
+
+        let (all, hidden_none) = select_visible_toplevels(&windows, 20);
+        assert_eq!(all.len(), 10);
+        assert_eq!(hidden_none, 0);
+    }
+
+    #[test]
+    fn taskbar_caps_width_before_clock_without_overlap() {
+        let mut state = AppState::new(Theme::default(), Local::now());
+        state.workspaces = (1..=4)
+            .map(|id| WorkspaceInfo {
+                id,
+                name: id.to_string(),
+                active: id == 1,
+                urgent: false,
+                hidden: false,
+                coordinates: vec![id],
+            })
+            .collect();
+        state.toplevels = (1..=20)
+            .map(|id| ToplevelInfo {
+                id,
+                app_id: format!("org.example.app{id}"),
+                title: format!("App {id}"),
+                activated: id == 18,
+                minimized: false,
+            })
+            .collect();
+
+        let mut pixmap = Pixmap::new(900, 36).unwrap();
+        let mut text = TextRenderer::new();
+        let mut icons = IconCache::new();
+        let layout = render_bar(
+            &mut pixmap.as_mut(),
+            &mut text,
+            &mut icons,
+            &state,
+            900,
+            1.0,
+        );
+
+        assert_no_overlaps(&layout);
+        let clock = find_region(&layout, &BarHitTarget::Clock);
+        let taskbar_regions: Vec<(Rect, u32)> = layout
+            .regions
+            .iter()
+            .filter_map(|(r, t)| match *t {
+                BarHitTarget::Toplevel(id) => Some((*r, id)),
+                _ => None,
+            })
+            .collect();
+
+        assert!(!taskbar_regions.is_empty());
+        assert!(
+            taskbar_regions.len() < state.toplevels.len(),
+            "expected taskbar to cap entries on 900px bar"
+        );
+        assert!(
+            taskbar_regions.iter().any(|(_, id)| *id == 18),
+            "expected activated window #18 to stay visible"
+        );
+        let gap = state.theme.bar.pill_gap as f32;
+        for (rect, _) in taskbar_regions {
+            assert!(
+                rect.x + rect.width <= clock.x - gap,
+                "taskbar item {rect:?} must stay strictly left of clock {clock:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn taskbar_hides_cleanly_when_no_room_before_clock() {
+        let mut state = AppState::new(Theme::default(), Local::now());
+        state.workspaces = (1..=4)
+            .map(|id| WorkspaceInfo {
+                id,
+                name: id.to_string(),
+                active: id == 1,
+                urgent: false,
+                hidden: false,
+                coordinates: vec![id],
+            })
+            .collect();
+        state.toplevels = (1..=10)
+            .map(|id| ToplevelInfo {
+                id,
+                app_id: format!("org.example.app{id}"),
+                title: format!("App {id}"),
+                activated: id == 1,
+                minimized: false,
+            })
+            .collect();
+
+        let mut pixmap = Pixmap::new(420, 36).unwrap();
+        let mut text = TextRenderer::new();
+        let mut icons = IconCache::new();
+        let layout = render_bar(
+            &mut pixmap.as_mut(),
+            &mut text,
+            &mut icons,
+            &state,
+            420,
+            1.0,
+        );
+
+        let clock = find_region(&layout, &BarHitTarget::Clock);
+        for (rect, target) in &layout.regions {
+            if matches!(target, BarHitTarget::Toplevel(_)) {
+                assert!(
+                    rect.x + rect.width <= clock.x,
+                    "taskbar item {rect:?} overlapped clock {clock:?}"
+                );
+            }
+        }
     }
 }
