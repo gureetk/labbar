@@ -8,8 +8,9 @@ pub mod wifi_nm;
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 
 /// Boxed `Send` future alias used by backend traits so implementations can be swapped
 /// dynamically (e.g., `wifi_iwd` vs temporary `#[cfg(feature = "fedora-test")] wifi_nm`).
@@ -336,6 +337,70 @@ impl PowerBackend for StubPowerBackend {
     }
     fn power_off(&self) -> BoxFuture<'_, Result<(), BackendError>> {
         Box::pin(async { Err(BackendError::Unavailable("Power backend not wired".into())) })
+    }
+}
+
+/// Runtime bundle of all system backends wired into the single-threaded event loop.
+#[derive(Clone)]
+pub struct Backends {
+    pub wifi: Arc<dyn WifiBackend>,
+    pub bluetooth: Arc<dyn BluetoothBackend>,
+    pub audio: Arc<dyn AudioBackend>,
+    pub power: Arc<dyn PowerBackend>,
+}
+
+impl Backends {
+    /// Initializes all system backends on the current Tokio runtime and spawns
+    /// event-driven D-Bus and netlink listeners with zero polling loops.
+    ///
+    /// Falls back cleanly to stub or inert backends whenever a daemon or system D-Bus
+    /// is unreachable at startup so `labbar` always launches.
+    pub async fn init(tx: mpsc::UnboundedSender<BackendEvent>) -> Self {
+        #[cfg(feature = "fedora-test")]
+        let (wifi, power): (Arc<dyn WifiBackend>, Arc<dyn PowerBackend>) = {
+            let wifi: Arc<dyn WifiBackend> =
+                Arc::new(wifi_nm::NmWifiBackend::new(tx.clone()).await);
+            let power: Arc<dyn PowerBackend> = match logind::LogindPowerBackend::connect().await {
+                Ok(backend) => Arc::new(backend),
+                Err(err) => {
+                    log::warn!("logind unavailable; falling back to stub power backend: {err}");
+                    Arc::new(StubPowerBackend)
+                }
+            };
+            (wifi, power)
+        };
+
+        #[cfg(not(feature = "fedora-test"))]
+        let (wifi, power): (Arc<dyn WifiBackend>, Arc<dyn PowerBackend>) =
+            match zbus::Connection::system().await {
+                Ok(conn) => {
+                    let power: Arc<dyn PowerBackend> =
+                        Arc::new(logind::LogindPowerBackend::new(conn.clone()));
+                    let wifi: Arc<dyn WifiBackend> =
+                        Arc::new(wifi_iwd::IwdWifiBackend::from_connection(conn, tx.clone()).await);
+                    (wifi, power)
+                }
+                Err(err) => {
+                    log::warn!(
+                        "system D-Bus unavailable for iwd/logind; falling back to stub backends: {err}"
+                    );
+                    let _ = tx.send(BackendEvent::WifiUpdated(WifiState::default()));
+                    (Arc::new(StubWifiBackend), Arc::new(StubPowerBackend))
+                }
+            };
+
+        let bluetooth: Arc<dyn BluetoothBackend> = Arc::new(bluez::BluezBackend::spawn(tx.clone()));
+        let audio: Arc<dyn AudioBackend> =
+            Arc::new(audio::WpctlAudioBackend::new(Some(tx.clone())));
+
+        sysfs::spawn_power_uevent_watcher(tx);
+
+        Self {
+            wifi,
+            bluetooth,
+            audio,
+            power,
+        }
     }
 }
 
