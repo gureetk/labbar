@@ -1,4 +1,5 @@
 pub mod bar_view;
+pub mod control_popup;
 pub mod widgets;
 
 use tiny_skia::PixmapMut;
@@ -69,7 +70,12 @@ pub trait PopupView {
 ///
 /// Milestone 3 PRs (`PR-3.2`–`PR-3.5`) replace each arm with the full popover implementation.
 pub fn create_popup_view(kind: PopupKind) -> Box<dyn PopupView> {
-    Box::new(PlaceholderPopup::new(kind))
+    match kind {
+        PopupKind::ControlCenter => Box::new(control_popup::ControlCenterPopup::new()),
+        PopupKind::Wifi | PopupKind::Bluetooth | PopupKind::Audio => {
+            Box::new(PlaceholderPopup::new(kind))
+        }
+    }
 }
 
 /// Milestone 0 proof-of-concept popover demonstrating native `xdg_popup` anchoring,
