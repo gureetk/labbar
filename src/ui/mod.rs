@@ -1,5 +1,6 @@
 pub mod bar_view;
 pub mod widgets;
+pub mod wifi_popup;
 
 use tiny_skia::PixmapMut;
 
@@ -69,7 +70,10 @@ pub trait PopupView {
 ///
 /// Milestone 3 PRs (`PR-3.2`–`PR-3.5`) replace each arm with the full popover implementation.
 pub fn create_popup_view(kind: PopupKind) -> Box<dyn PopupView> {
-    Box::new(PlaceholderPopup::new(kind))
+    match kind {
+        PopupKind::Wifi => Box::new(wifi_popup::WifiPopup::new()),
+        other => Box::new(PlaceholderPopup::new(other)),
+    }
 }
 
 /// Milestone 0 proof-of-concept popover demonstrating native `xdg_popup` anchoring,
