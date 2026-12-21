@@ -1,4 +1,5 @@
 pub mod audio;
+pub mod bluez;
 pub mod logind;
 pub mod sysfs;
 #[cfg(feature = "fedora-test")]
