@@ -1,11 +1,14 @@
+pub mod audio_popup;
 pub mod bar_view;
+pub mod bt_popup;
 pub mod control_popup;
 pub mod widgets;
+pub mod wifi_popup;
 
 use tiny_skia::PixmapMut;
 
-use crate::render::{fill_rounded_rect, text::TextRenderer};
-use crate::state::{AppState, PopupKind, Rect, UiAction};
+use crate::render::text::TextRenderer;
+use crate::state::{AppState, PopupKind, UiAction};
 
 /// Result returned by a popover input handler.
 #[derive(Debug, Default)]
@@ -66,97 +69,13 @@ pub trait PopupView {
     }
 }
 
-/// Instantiates the popover view for `kind`.
-///
-/// Milestone 3 PRs (`PR-3.2`–`PR-3.5`) replace each arm with the full popover implementation.
+/// Instantiates the integrated popover view for `kind`.
 pub fn create_popup_view(kind: PopupKind) -> Box<dyn PopupView> {
     match kind {
+        PopupKind::Wifi => Box::new(wifi_popup::WifiPopup::new()),
+        PopupKind::Bluetooth => Box::new(bt_popup::BluetoothPopup::new()),
+        PopupKind::Audio => Box::new(audio_popup::AudioPopup::new()),
         PopupKind::ControlCenter => Box::new(control_popup::ControlCenterPopup::new()),
-        PopupKind::Wifi | PopupKind::Bluetooth | PopupKind::Audio => {
-            Box::new(PlaceholderPopup::new(kind))
-        }
-    }
-}
-
-/// Milestone 0 proof-of-concept popover demonstrating native `xdg_popup` anchoring,
-/// dark + coral styling, click-outside / `Esc` dismissal, and immediate shm teardown.
-struct PlaceholderPopup {
-    kind: PopupKind,
-}
-
-impl PlaceholderPopup {
-    fn new(kind: PopupKind) -> Self {
-        Self { kind }
-    }
-
-    fn title(&self) -> &'static str {
-        match self.kind {
-            PopupKind::Wifi => "Wi-Fi",
-            PopupKind::Bluetooth => "Bluetooth",
-            PopupKind::Audio => "Audio",
-            PopupKind::ControlCenter => "Control Center",
-        }
-    }
-}
-
-impl PopupView for PlaceholderPopup {
-    fn desired_size(&self, _state: &AppState) -> (u32, u32) {
-        (280, 112)
-    }
-
-    fn render(
-        &mut self,
-        pixmap: &mut PixmapMut<'_>,
-        text: &mut TextRenderer,
-        state: &AppState,
-        scale: f32,
-    ) {
-        let (w, h) = self.desired_size(state);
-        let colors = &state.theme.colors;
-
-        widgets::draw_popover_frame(pixmap, w, h, &state.theme, scale);
-
-        let badge = Rect::new(14.0, 14.0, 8.0, 18.0);
-        fill_rounded_rect(pixmap, badge, 4.0, colors.accent_color(), scale);
-
-        text.draw_text(
-            pixmap,
-            self.title(),
-            30.0,
-            13.0,
-            Some(w as f32 - 44.0),
-            &state.theme.font.family,
-            state.theme.font.size + 1.0,
-            true,
-            colors.fg_color(),
-            scale,
-        );
-
-        text.draw_text(
-            pixmap,
-            "Popover ready (Milestone 3 UI pending)",
-            14.0,
-            48.0,
-            Some(w as f32 - 28.0),
-            &state.theme.font.family,
-            state.theme.font.size - 1.0,
-            false,
-            colors.muted_color(),
-            scale,
-        );
-
-        text.draw_text(
-            pixmap,
-            "Click outside or press Esc to close",
-            14.0,
-            74.0,
-            Some(w as f32 - 28.0),
-            &state.theme.font.family,
-            state.theme.font.size - 1.5,
-            false,
-            colors.accent_color(),
-            scale,
-        );
     }
 }
 
@@ -203,9 +122,26 @@ mod tests {
         let mut state = AppState::new(Theme::default(), Local::now());
         state.active_popup = Some(PopupKind::Bluetooth);
 
-        let mut placeholder = PlaceholderPopup::new(PopupKind::Wifi);
-        assert!(placeholder.on_open(&state).is_empty());
-        assert!(placeholder.on_close().is_empty());
+        struct DefaultPopup;
+
+        impl PopupView for DefaultPopup {
+            fn desired_size(&self, _state: &AppState) -> (u32, u32) {
+                (100, 100)
+            }
+
+            fn render(
+                &mut self,
+                _pixmap: &mut PixmapMut<'_>,
+                _text: &mut TextRenderer,
+                _state: &AppState,
+                _scale: f32,
+            ) {
+            }
+        }
+
+        let mut default_popup = DefaultPopup;
+        assert!(default_popup.on_open(&state).is_empty());
+        assert!(default_popup.on_close().is_empty());
 
         let mut mock = MockPopup {
             open_called: false,
