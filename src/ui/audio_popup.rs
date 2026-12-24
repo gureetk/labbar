@@ -716,6 +716,10 @@ impl PopupView for AudioPopup {
         }
     }
 
+    fn is_dragging(&self) -> bool {
+        self.dragging.is_some()
+    }
+
     fn on_pointer_leave(&mut self) -> PopupOutcome {
         self.last_pointer = None;
         if self.dragging.is_some() {

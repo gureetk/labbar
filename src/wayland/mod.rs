@@ -35,7 +35,7 @@ use wayland_client::{
     globals::GlobalList,
     protocol::{
         wl_keyboard::{self, WlKeyboard},
-        wl_output,
+        wl_output::{self, WlOutput},
         wl_pointer::WlPointer,
         wl_seat::WlSeat,
         wl_surface::WlSurface,
@@ -62,7 +62,7 @@ use wayland_protocols_wlr::foreign_toplevel::v1::client::{
 
 use crate::render::text::TextRenderer;
 use crate::state::{AppState, BarHitTarget, PopupKind, Rect, UiAction};
-use crate::ui::bar_view;
+use crate::ui::{PopupOutcome, bar_view};
 use crate::wayland::{
     bar::BarSurface, popup::ActivePopup, toplevels::ToplevelsState, workspaces::WorkspacesState,
 };
@@ -84,7 +84,6 @@ pub struct WaylandState {
     seat_state: SeatState,
     compositor: CompositorState,
     shm: Shm,
-    #[allow(dead_code)]
     layer_shell: LayerShell,
     xdg_shell: XdgShell,
     viewporter: Option<WpViewporter>,
@@ -97,11 +96,17 @@ pub struct WaylandState {
     keyboard: Option<WlKeyboard>,
 
     pub bar: BarSurface,
+    /// Display the bar is on, once known.
+    bar_output: Option<WlOutput>,
+    /// The bar lost its display and waits for another one to appear.
+    bar_lost: bool,
+    bar_scroll: ScrollAccumulator,
+    /// Whether the pointer is over the bar or the popover.
+    pointer_inside: bool,
     pub popup: Option<ActivePopup>,
     pub app: AppState,
     pub text: TextRenderer,
     pub pending_actions: Vec<UiAction>,
-    pub should_exit: bool,
 }
 
 impl WaylandState {
@@ -124,25 +129,17 @@ impl WaylandState {
         let workspaces = WorkspacesState::bind(globals, qh);
         let toplevels = ToplevelsState::bind(globals, qh);
 
-        let bar_height = app.theme.bar_surface_height();
-        let surface = compositor.create_surface(qh);
-        let viewport = viewporter
-            .as_ref()
-            .map(|vp| vp.get_viewport(&surface, qh, ()));
-        let fractional_scale = fractional_scale_mgr
-            .as_ref()
-            .map(|fsm| fsm.get_fractional_scale(&surface, qh, SurfaceRole::Bar));
-
-        // Single bar on compositor's default output (`output = None`).
-        let layer_surface =
-            layer_shell.create_layer_surface(qh, surface, Layer::Top, Some("labbar"), None);
-        layer_surface.set_anchor(Anchor::TOP | Anchor::LEFT | Anchor::RIGHT);
-        layer_surface.set_size(0, bar_height);
-        layer_surface.set_exclusive_zone(app.theme.exclusive_zone() as i32);
-        layer_surface.set_keyboard_interactivity(KeyboardInteractivity::None);
-        layer_surface.commit();
-
-        let bar = BarSurface::new(layer_surface, viewport, fractional_scale, &shm, bar_height)?;
+        // Single bar on the compositor's default output (`output = None`).
+        let bar = Self::create_bar(
+            &compositor,
+            &layer_shell,
+            &shm,
+            viewporter.as_ref(),
+            fractional_scale_mgr.as_ref(),
+            &app,
+            None,
+            qh,
+        )?;
 
         Ok(Self {
             registry_state,
@@ -160,25 +157,106 @@ impl WaylandState {
             pointer: None,
             keyboard: None,
             bar,
+            bar_output: None,
+            bar_lost: false,
+            bar_scroll: ScrollAccumulator::default(),
+            pointer_inside: false,
             popup: None,
             app,
             text: TextRenderer::new(),
             pending_actions: Vec::new(),
-            should_exit: false,
         })
     }
 
+    /// Creates the bar's layer surface on `output`, or where the compositor prefers.
+    #[allow(clippy::too_many_arguments)]
+    fn create_bar(
+        compositor: &CompositorState,
+        layer_shell: &LayerShell,
+        shm: &Shm,
+        viewporter: Option<&WpViewporter>,
+        fractional_scale_mgr: Option<&WpFractionalScaleManagerV1>,
+        app: &AppState,
+        output: Option<&WlOutput>,
+        qh: &QueueHandle<Self>,
+    ) -> Result<BarSurface, Box<dyn std::error::Error>> {
+        let bar_height = app.theme.bar_surface_height();
+        let surface = compositor.create_surface(qh);
+        let viewport = viewporter.map(|vp| vp.get_viewport(&surface, qh, ()));
+        let fractional_scale = fractional_scale_mgr
+            .map(|fsm| fsm.get_fractional_scale(&surface, qh, SurfaceRole::Bar));
+
+        let layer_surface =
+            layer_shell.create_layer_surface(qh, surface, Layer::Top, Some("labbar"), output);
+        layer_surface.set_anchor(Anchor::TOP | Anchor::LEFT | Anchor::RIGHT);
+        layer_surface.set_size(0, bar_height);
+        layer_surface.set_exclusive_zone(app.theme.exclusive_zone() as i32);
+        layer_surface.set_keyboard_interactivity(KeyboardInteractivity::None);
+        layer_surface.commit();
+
+        BarSurface::new(layer_surface, viewport, fractional_scale, shm, bar_height)
+    }
+
+    /// Re-creates the bar on `output` after its previous surface went away.
+    fn place_bar(&mut self, output: WlOutput, qh: &QueueHandle<Self>) {
+        match Self::create_bar(
+            &self.compositor,
+            &self.layer_shell,
+            &self.shm,
+            self.viewporter.as_ref(),
+            self.fractional_scale_mgr.as_ref(),
+            &self.app,
+            Some(&output),
+            qh,
+        ) {
+            Ok(bar) => {
+                self.bar = bar; // Rendered upon LayerShellHandler::configure.
+                self.bar_output = Some(output);
+                self.bar_lost = false;
+            }
+            Err(err) => log::error!("failed to re-create the bar: {err}"),
+        }
+    }
+
+    /// Moves the bar to another display after the compositor removed it.
+    ///
+    /// Without another display, retries the same one if `retry_same` is set. Otherwise the bar
+    /// comes back with the next display that is connected.
+    fn relocate_bar(&mut self, retry_same: bool, qh: &QueueHandle<Self>) {
+        self.bar.configured = false;
+        self.bar_lost = true;
+        self.close_popup();
+        bar_view::clear_bar_hover(&mut self.app);
+
+        let previous = self.bar_output.take();
+        let other = self
+            .output_state
+            .outputs()
+            .find(|output| Some(output) != previous.as_ref());
+        match other.or(previous.filter(|_| retry_same)) {
+            Some(output) => {
+                log::info!("bar surface was removed; re-creating it");
+                self.place_bar(output, qh);
+            }
+            None => log::info!("bar surface was removed; waiting for a display"),
+        }
+    }
+
     /// Strict dirty-flag rendering pass: only redraws surfaces whose state actually changed.
-    pub fn render_if_dirty(&mut self) {
-        if self.app.bar_dirty && self.bar.configured {
-            self.bar.render(&self.app, &mut self.text);
+    ///
+    /// Each surface draws at most once per compositor frame. Input that arrives faster only updates
+    /// state, so the event loop stays free to run timers and backend tasks. The frame callback is
+    /// requested with each draw, not in a loop, so an idle bar still causes no wakeups.
+    pub fn render_if_dirty(&mut self, qh: &QueueHandle<Self>) {
+        if self.app.bar_dirty && self.bar.configured && !self.bar.frame_pending {
+            self.bar.render(&self.app, &mut self.text, qh);
             self.app.bar_dirty = false;
         }
         if self.app.popup_dirty {
             if let Some(popup) = self.popup.as_mut() {
-                if popup.configured {
+                if popup.configured && !popup.frame_pending {
                     if !popup.sync_desired_size(&self.app, &self.xdg_shell) {
-                        popup.render(&self.app, &mut self.text);
+                        popup.render(&self.app, &mut self.text, qh);
                     }
                     self.app.popup_dirty = false;
                 }
@@ -196,16 +274,21 @@ impl WaylandState {
         serial: u32,
         qh: &QueueHandle<Self>,
     ) {
-        let was_same = self.popup.as_ref().is_some_and(|p| p.kind == kind);
-        self.close_popup();
-        if was_same {
+        if self.popup.as_ref().is_some_and(|p| p.kind == kind) {
+            self.close_popup();
             return;
         }
+        self.drop_popup();
 
         let Some(seat) = self.primary_seat.clone() else {
             log::warn!("cannot open popup: no wl_seat bound yet");
+            self.set_bar_keyboard_focus(false);
             return;
         };
+
+        // The popup grab does not move keyboard focus and blocks focus changes once it starts, so
+        // the bar takes the focus first. Otherwise Esc would go to the window below.
+        self.set_bar_keyboard_focus(true);
 
         match ActivePopup::open(
             kind,
@@ -233,12 +316,34 @@ impl WaylandState {
             }
             Err(err) => {
                 log::error!("failed to open xdg_popup ({kind:?}): {err}");
+                self.set_bar_keyboard_focus(false);
             }
         }
     }
 
-    /// Destroys the active `xdg_popup` and immediately drops its dedicated `wl_shm` `SlotPool`.
+    /// Closes the active popover, if any, and hands keyboard focus back to the compositor.
     pub fn close_popup(&mut self) {
+        let was_open = self.popup.is_some();
+        self.drop_popup();
+        if was_open {
+            self.set_bar_keyboard_focus(false);
+        }
+    }
+
+    fn set_bar_keyboard_focus(&self, focus: bool) {
+        if !self.bar.configured {
+            return;
+        }
+        self.bar.layer_surface.set_keyboard_interactivity(if focus {
+            KeyboardInteractivity::Exclusive
+        } else {
+            KeyboardInteractivity::None
+        });
+        self.bar.layer_surface.commit();
+    }
+
+    /// Destroys the active `xdg_popup` and immediately drops its dedicated `wl_shm` `SlotPool`.
+    fn drop_popup(&mut self) {
         if let Some(mut active) = self.popup.take() {
             let cleanup = active.collect_close_actions();
             self.pending_actions.extend(cleanup);
@@ -271,6 +376,16 @@ impl WaylandState {
 
     fn handle_bar_pointer_event(&mut self, event: &PointerEvent) {
         let (x, y) = (event.position.0 as f32, event.position.1 as f32);
+
+        // A slider drag that wandered onto the bar still belongs to the popover.
+        if let Some(popup) = self.popup.as_ref().filter(|p| p.view.is_dragging()) {
+            let (left, top) = (popup.position.0 as f32, popup.position.1 as f32);
+            if !matches!(event.kind, PointerEventKind::Leave { .. }) {
+                self.apply_popup_pointer(&event.kind, x - left, y - top);
+            }
+            return;
+        }
+
         match event.kind {
             PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
                 bar_view::update_bar_hover(&mut self.app, &self.bar.layout, x, y);
@@ -288,7 +403,7 @@ impl WaylandState {
                 let Some((_, target)) = self.bar.hit_test(x, y) else {
                     return;
                 };
-                let steps = scroll_steps(vertical);
+                let steps = self.bar_scroll.push(target, vertical);
                 if steps == 0.0 {
                     return;
                 }
@@ -373,12 +488,32 @@ impl WaylandState {
     }
 
     fn handle_popup_pointer_event(&mut self, event: &PointerEvent) {
+        let (x, y) = (event.position.0 as f32, event.position.1 as f32);
+        self.apply_popup_pointer(&event.kind, x, y);
+    }
+
+    /// Ends a slider drag whose button release will never arrive because the pointer left labbar.
+    ///
+    /// Compositors keep sending events to the pressed surface during a drag, or move the pointer
+    /// from the popover to the bar. Being over neither means that the drag is over.
+    pub fn finish_orphaned_drag(&mut self) {
+        if self.pointer_inside {
+            return;
+        }
+        if let Some(popup) = self.popup.as_mut().filter(|p| p.view.is_dragging()) {
+            let (x, y) = popup.last_pointer;
+            let outcome = popup.view.on_pointer_up(x, y, BTN_LEFT, &self.app);
+            self.apply_popup_outcome(outcome);
+        }
+    }
+
+    fn apply_popup_pointer(&mut self, kind: &PointerEventKind, x: f32, y: f32) {
         let Some(popup) = self.popup.as_mut() else {
             return;
         };
-        let (x, y) = (event.position.0 as f32, event.position.1 as f32);
-        let outcome = match event.kind {
+        let outcome = match *kind {
             PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
+                popup.last_pointer = (x, y);
                 popup.view.on_pointer_move(x, y, &self.app)
             }
             PointerEventKind::Leave { .. } => popup.view.on_pointer_leave(),
@@ -399,7 +534,10 @@ impl WaylandState {
                 popup.view.on_scroll(dy, &self.app)
             }
         };
+        self.apply_popup_outcome(outcome);
+    }
 
+    fn apply_popup_outcome(&mut self, outcome: PopupOutcome) {
         if outcome.dirty {
             self.app.popup_dirty = true;
         }
@@ -407,16 +545,46 @@ impl WaylandState {
     }
 }
 
-/// Converts a Wayland vertical axis scroll into signed step units (`+1.0` = scroll up / increase).
-fn scroll_steps(axis: AxisScroll) -> f32 {
-    if axis.value120 != 0 {
-        -(axis.value120 as f32) / 120.0
-    } else if axis.discrete != 0 {
-        -(axis.discrete as f32)
-    } else if axis.absolute.abs() >= 1.0 {
-        if axis.absolute < 0.0 { 1.0 } else { -1.0 }
-    } else {
-        0.0
+/// Touchpad distance, in logical pixels, that counts as one wheel notch.
+const TOUCHPAD_PIXELS_PER_STEP: f64 = 20.0;
+/// Units per wheel notch in `wl_pointer.axis_value120`.
+const UNITS_PER_STEP: f64 = 120.0;
+
+/// Turns wheel and touchpad scrolling over a bar widget into whole steps.
+///
+/// Touchpads and high-resolution wheels send many small events per gesture, so the distance adds
+/// up here until it is worth a step.
+#[derive(Debug, Default)]
+struct ScrollAccumulator {
+    target: Option<BarHitTarget>,
+    units: f64,
+}
+
+impl ScrollAccumulator {
+    /// Adds one vertical scroll event over `target` and returns the completed steps
+    /// (`+1.0` = scroll up / increase).
+    fn push(&mut self, target: BarHitTarget, axis: AxisScroll) -> f32 {
+        let units = if axis.value120 != 0 {
+            f64::from(axis.value120)
+        } else if axis.discrete != 0 {
+            f64::from(axis.discrete) * UNITS_PER_STEP
+        } else {
+            axis.absolute * (UNITS_PER_STEP / TOUCHPAD_PIXELS_PER_STEP)
+        };
+
+        // Leftover distance only carries over within one gesture.
+        if self.target != Some(target) || self.units * units < 0.0 {
+            self.units = 0.0;
+        }
+        self.target = Some(target);
+        self.units += units;
+
+        let steps = (self.units / UNITS_PER_STEP).trunc();
+        self.units -= steps * UNITS_PER_STEP;
+        if axis.stop {
+            self.units = 0.0;
+        }
+        if steps == 0.0 { 0.0 } else { -steps as f32 }
     }
 }
 
@@ -460,19 +628,28 @@ impl CompositorHandler for WaylandState {
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
-        _surface: &WlSurface,
+        surface: &WlSurface,
         _time: u32,
     ) {
-        // Intentionally empty: labbar never runs a continuous frame callback loop (0% idle CPU).
+        if surface == self.bar.wl_surface() {
+            self.bar.frame_pending = false;
+        } else if let Some(popup) = self.popup.as_mut() {
+            if surface == popup.wl_surface() {
+                popup.frame_pending = false;
+            }
+        }
     }
 
     fn surface_enter(
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
-        _surface: &WlSurface,
-        _output: &wl_output::WlOutput,
+        surface: &WlSurface,
+        output: &WlOutput,
     ) {
+        if surface == self.bar.wl_surface() {
+            self.bar_output = Some(output.clone());
+        }
     }
 
     fn surface_leave(
@@ -480,7 +657,7 @@ impl CompositorHandler for WaylandState {
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
         _surface: &WlSurface,
-        _output: &wl_output::WlOutput,
+        _output: &WlOutput,
     ) {
     }
 }
@@ -490,28 +667,19 @@ impl OutputHandler for WaylandState {
         &mut self.output_state
     }
 
-    fn new_output(
-        &mut self,
-        _conn: &Connection,
-        _qh: &QueueHandle<Self>,
-        _output: wl_output::WlOutput,
-    ) {
+    fn new_output(&mut self, _conn: &Connection, qh: &QueueHandle<Self>, output: WlOutput) {
+        if self.bar_lost {
+            self.place_bar(output, qh);
+        }
     }
 
-    fn update_output(
-        &mut self,
-        _conn: &Connection,
-        _qh: &QueueHandle<Self>,
-        _output: wl_output::WlOutput,
-    ) {
-    }
+    fn update_output(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _output: WlOutput) {}
 
-    fn output_destroyed(
-        &mut self,
-        _conn: &Connection,
-        _qh: &QueueHandle<Self>,
-        _output: wl_output::WlOutput,
-    ) {
+    fn output_destroyed(&mut self, _conn: &Connection, qh: &QueueHandle<Self>, output: WlOutput) {
+        // labwc drops the bar together with its display, without a layer surface `closed` event.
+        if self.bar_output.as_ref() == Some(&output) {
+            self.relocate_bar(false, qh);
+        }
     }
 }
 
@@ -522,9 +690,12 @@ impl ShmHandler for WaylandState {
 }
 
 impl LayerShellHandler for WaylandState {
-    fn closed(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _layer: &LayerSurface) {
-        self.close_popup();
-        self.should_exit = true;
+    fn closed(&mut self, _conn: &Connection, qh: &QueueHandle<Self>, layer: &LayerSurface) {
+        if *layer == self.bar.layer_surface {
+            // A surface that was refused before it was ever shown is not retried right away.
+            let was_shown = self.bar.configured;
+            self.relocate_bar(was_shown, qh);
+        }
     }
 
     fn configure(
@@ -546,6 +717,7 @@ impl LayerShellHandler for WaylandState {
             self.bar.width = new_w;
             self.bar.height = new_h;
             self.bar.configured = true;
+            self.bar.frame_pending = false;
             self.app.bar_dirty = true;
         }
     }
@@ -571,7 +743,9 @@ impl PopupHandler for WaylandState {
         if config.height > 0 {
             active.height = config.height as u32;
         }
+        active.position = config.position;
         active.configured = true;
+        active.frame_pending = false;
         self.app.popup_dirty = true;
     }
 
@@ -643,6 +817,7 @@ impl SeatHandler for WaylandState {
         if capability == Capability::Pointer {
             if let Some(ptr) = self.pointer.take() {
                 ptr.release();
+                self.pointer_inside = false;
             }
         }
         if capability == Capability::Keyboard {
@@ -668,6 +843,11 @@ impl PointerHandler for WaylandState {
         events: &[PointerEvent],
     ) {
         for event in events {
+            match event.kind {
+                PointerEventKind::Enter { .. } => self.pointer_inside = true,
+                PointerEventKind::Leave { .. } => self.pointer_inside = false,
+                _ => {}
+            }
             if event.surface == *self.bar.wl_surface() {
                 self.handle_bar_pointer_event(event);
             } else if self
@@ -864,24 +1044,56 @@ smithay_client_toolkit::delegate_dispatch2!(WaylandState);
 mod tests {
     use super::*;
 
-    #[test]
-    fn scroll_steps_prefers_value120_and_inverts_up_to_positive() {
-        let up = AxisScroll {
-            value120: -120,
+    fn axis(absolute: f64, value120: i32) -> AxisScroll {
+        AxisScroll {
+            absolute,
+            value120,
             ..AxisScroll::default()
-        };
-        assert_eq!(scroll_steps(up), 1.0);
+        }
+    }
 
-        let down = AxisScroll {
-            value120: 120,
-            ..AxisScroll::default()
-        };
-        assert_eq!(scroll_steps(down), -1.0);
+    #[test]
+    fn scroll_accumulator_steps_once_per_wheel_notch() {
+        let mut scroll = ScrollAccumulator::default();
+        // Wheels report pixels too; `value120` wins. Up is positive.
+        assert_eq!(scroll.push(BarHitTarget::Volume, axis(-15.0, -120)), 1.0);
+        assert_eq!(scroll.push(BarHitTarget::Volume, axis(15.0, 120)), -1.0);
 
         let discrete_up = AxisScroll {
             discrete: -2,
             ..AxisScroll::default()
         };
-        assert_eq!(scroll_steps(discrete_up), 2.0);
+        assert_eq!(scroll.push(BarHitTarget::Volume, discrete_up), 2.0);
+
+        // A high-resolution wheel sends one notch in small parts.
+        let steps: f32 = (0..8)
+            .map(|_| scroll.push(BarHitTarget::Volume, axis(-1.9, -15)))
+            .sum();
+        assert_eq!(steps, 1.0);
+    }
+
+    #[test]
+    fn scroll_accumulator_adds_up_touchpad_distance() {
+        let swipe = |scroll: &mut ScrollAccumulator, events: usize, pixels: f64| -> f32 {
+            (0..events)
+                .map(|_| scroll.push(BarHitTarget::Volume, axis(pixels, 0)))
+                .sum()
+        };
+
+        // The same distance gives the same steps, fast or slow.
+        assert_eq!(swipe(&mut ScrollAccumulator::default(), 10, 6.0), -3.0);
+        assert_eq!(swipe(&mut ScrollAccumulator::default(), 120, 0.5), -3.0);
+
+        // Leftover distance is dropped on a new direction, another widget, or a finished gesture.
+        let mut scroll = ScrollAccumulator::default();
+        assert_eq!(scroll.push(BarHitTarget::Volume, axis(19.0, 0)), 0.0);
+        assert_eq!(scroll.push(BarHitTarget::Volume, axis(-19.0, 0)), 0.0);
+        assert_eq!(scroll.push(BarHitTarget::Brightness, axis(-19.0, 0)), 0.0);
+        let stop = AxisScroll {
+            stop: true,
+            ..AxisScroll::default()
+        };
+        assert_eq!(scroll.push(BarHitTarget::Brightness, stop), 0.0);
+        assert_eq!(scroll.push(BarHitTarget::Brightness, axis(-19.0, 0)), 0.0);
     }
 }

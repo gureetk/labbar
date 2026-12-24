@@ -1,5 +1,5 @@
 use smithay_client_toolkit::{
-    compositor::{CompositorState, SurfaceData},
+    compositor::{CompositorState, FrameCallbackData, SurfaceData},
     shell::{
         wlr_layer::LayerSurface,
         xdg::{
@@ -12,7 +12,7 @@ use smithay_client_toolkit::{
 use tiny_skia::{Color, Pixmap};
 use wayland_client::{
     Dispatch, Proxy, QueueHandle,
-    protocol::{wl_seat::WlSeat, wl_shm, wl_surface::WlSurface},
+    protocol::{wl_callback::WlCallback, wl_seat::WlSeat, wl_shm, wl_surface::WlSurface},
 };
 use wayland_protocols::{
     wp::{
@@ -84,6 +84,12 @@ pub struct ActivePopup {
     pub height: u32,
     pub scale_120: u32,
     pub configured: bool,
+    /// `true` from a commit until the compositor is ready for the next frame.
+    pub frame_pending: bool,
+    /// Logical position relative to the bar surface, as placed by the compositor.
+    pub position: (i32, i32),
+    /// Last pointer position seen by `view`, in popup coordinates.
+    pub last_pointer: (f32, f32),
 }
 
 impl ActivePopup {
@@ -150,6 +156,9 @@ impl ActivePopup {
             height,
             scale_120: initial_scale_120.max(120),
             configured: false,
+            frame_pending: false,
+            position: (0, 0),
+            last_pointer: (0.0, 0.0),
         })
     }
 
@@ -224,7 +233,10 @@ impl ActivePopup {
     }
 
     /// Renders the popup into its dedicated `wl_shm` buffer and commits once.
-    pub fn render(&mut self, state: &AppState, text: &mut TextRenderer) {
+    pub fn render<D>(&mut self, state: &AppState, text: &mut TextRenderer, qh: &QueueHandle<D>)
+    where
+        D: Dispatch<WlCallback, FrameCallbackData> + 'static,
+    {
         if !self.configured || self.width == 0 || self.height == 0 {
             return;
         }
@@ -270,7 +282,9 @@ impl ActivePopup {
             log::error!("failed to attach popup buffer: {err}");
             return;
         }
+        surface.frame(qh, FrameCallbackData(surface.clone()));
         surface.commit();
+        self.frame_pending = true;
     }
 }
 

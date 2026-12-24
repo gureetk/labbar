@@ -23,6 +23,11 @@ use wayland_client::{
 
 const SLIDER_THROTTLE_INTERVAL: Duration = Duration::from_millis(50);
 
+/// How long an armed Reboot/Power Off tile waits for its confirming click.
+const CONFIRM_WINDOW: Duration = Duration::from_secs(3);
+/// Confirming clicks sooner than this after arming are ignored, so a double-click never confirms.
+const CONFIRM_MIN_DELAY: Duration = Duration::from_millis(500);
+
 /// Keeps a cloned Wayland `Connection` alive for `tokio::io::unix::AsyncFd`.
 struct WaylandFd(Connection);
 
@@ -181,6 +186,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     loop {
         event_queue.dispatch_pending(&mut wayland)?;
+        wayland.finish_orphaned_drag();
         process_ui_actions(
             &mut wayland,
             &qh,
@@ -190,16 +196,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             &mut confirm_deadline,
             &mut slider_throttle,
         );
-        wayland.render_if_dirty();
+        wayland.render_if_dirty(&qh);
 
         if let Err(err) = conn.flush() {
             if !is_would_block(&err) {
                 return Err(err.into());
             }
-        }
-
-        if wayland.should_exit {
-            break;
         }
 
         if !wayland.pending_actions.is_empty() {
@@ -252,9 +254,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 wayland.pending_actions.push(UiAction::RefreshExternalState);
             }
         }
-    }
 
-    Ok(())
+        // With input always waiting, `select!` returns without ever suspending. Yield so timers and
+        // spawned backend tasks run during a drag too.
+        tokio::task::yield_now().await;
+    }
+}
+
+/// Whether a confirming click came long enough after the click that armed the action.
+fn is_deliberate_confirm(confirm_deadline: Option<Instant>, now: Instant) -> bool {
+    confirm_deadline.is_some_and(|deadline| now + CONFIRM_WINDOW >= deadline + CONFIRM_MIN_DELAY)
 }
 
 fn clamp_unit(value: f32) -> f32 {
@@ -739,7 +748,7 @@ fn process_ui_actions(
             }
             UiAction::ArmConfirm(target) => {
                 wayland.app.armed_confirm = Some(target);
-                *confirm_deadline = Some(Instant::now() + Duration::from_secs(3));
+                *confirm_deadline = Some(Instant::now() + CONFIRM_WINDOW);
                 wayland
                     .app
                     .mark_popup_dirty_if_open(PopupKind::ControlCenter);
@@ -762,6 +771,11 @@ fn process_ui_actions(
                         log::warn!("failed to suspend system: {err}");
                     }
                 });
+            }
+            UiAction::PowerReboot | UiAction::PowerOff
+                if !is_deliberate_confirm(*confirm_deadline, Instant::now()) =>
+            {
+                log::debug!("ignoring {action:?}: confirmed too soon after arming");
             }
             UiAction::PowerReboot => {
                 wayland.close_popup();
@@ -961,5 +975,17 @@ mod tests {
 
         throttle.clear_source_volume();
         assert_eq!(throttle.deadline, None);
+    }
+
+    #[test]
+    fn double_click_does_not_confirm_power_actions() {
+        let armed_at = Instant::now();
+        let deadline = Some(armed_at + CONFIRM_WINDOW);
+        let after_ms = |ms| armed_at + Duration::from_millis(ms);
+
+        assert!(!is_deliberate_confirm(deadline, after_ms(0)));
+        assert!(!is_deliberate_confirm(deadline, after_ms(499)));
+        assert!(is_deliberate_confirm(deadline, after_ms(500)));
+        assert!(!is_deliberate_confirm(None, after_ms(1000)));
     }
 }

@@ -470,6 +470,10 @@ impl PopupView for ControlCenterPopup {
         }
     }
 
+    fn is_dragging(&self) -> bool {
+        self.dragging.is_some()
+    }
+
     fn on_pointer_leave(&mut self) -> PopupOutcome {
         if self.hovered.take().is_some() {
             PopupOutcome {
