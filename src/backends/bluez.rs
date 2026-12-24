@@ -10,7 +10,7 @@ use zbus::message::Type as MessageType;
 use zbus::names::InterfaceName;
 use zbus::proxy::CacheProperties;
 use zbus::zvariant::{ObjectPath, OwnedValue, Value};
-use zbus::{Connection, MatchRule, MessageStream};
+use zbus::{Connection, DBusError, MatchRule, MessageStream};
 
 use super::{
     BackendError, BackendEvent, BluetoothBackend, BluetoothDevice, BluetoothState, BoxFuture,
@@ -30,9 +30,42 @@ const AGENT_CAPABILITY: &str = "NoInputNoOutput";
 type PropertyMap = HashMap<String, OwnedValue>;
 type InterfaceMap = HashMap<String, PropertyMap>;
 
+/// D-Bus error returned by [`LabbarBluezAgent`] for requests the user did not start.
+#[derive(Debug, DBusError)]
+#[zbus(prefix = "org.bluez.Error")]
+enum BluezAgentError {
+    Rejected(String),
+}
+
 /// Minimal `NoInputNoOutput` BlueZ pairing agent so headless Alpine setups can pair
 /// headphones and mice without running an external Bluetooth agent daemon.
-struct LabbarBluezAgent;
+///
+/// BlueZ also asks the agent about devices that start pairing or connecting on their own. There is
+/// no prompt to show for those, so only devices the user picked in labbar (or already trusts) are
+/// approved and everything else is rejected.
+struct LabbarBluezAgent {
+    inner: Arc<BluezInner>,
+}
+
+impl LabbarBluezAgent {
+    fn decide(
+        &self,
+        request: &str,
+        device: &ObjectPath<'_>,
+        allowed: impl FnOnce(&BluezCache, &str) -> bool,
+    ) -> Result<(), BluezAgentError> {
+        let cache = self.inner.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if allowed(&cache, device.as_str()) {
+            log::debug!("bluez agent approved {request} for {device}");
+            Ok(())
+        } else {
+            log::warn!("bluez agent rejected unrequested {request} from {device}");
+            Err(BluezAgentError::Rejected(
+                "not requested by the user".into(),
+            ))
+        }
+    }
+}
 
 #[zbus::interface(name = "org.bluez.Agent1")]
 impl LabbarBluezAgent {
@@ -44,19 +77,24 @@ impl LabbarBluezAgent {
         log::debug!("bluez agent pairing request canceled");
     }
 
-    fn authorize_service(&self, device: ObjectPath<'_>, uuid: &str) -> zbus::fdo::Result<()> {
-        log::debug!("bluez agent authorizing service {uuid} for {device}");
-        Ok(())
+    fn authorize_service(&self, device: ObjectPath<'_>, uuid: &str) -> Result<(), BluezAgentError> {
+        self.decide(
+            &format!("service {uuid}"),
+            &device,
+            BluezCache::may_use_service,
+        )
     }
 
-    fn request_confirmation(&self, device: ObjectPath<'_>, passkey: u32) -> zbus::fdo::Result<()> {
-        log::debug!("bluez agent confirming passkey {passkey:06} for {device}");
-        Ok(())
+    fn request_confirmation(
+        &self,
+        device: ObjectPath<'_>,
+        _passkey: u32,
+    ) -> Result<(), BluezAgentError> {
+        self.decide("pairing confirmation", &device, BluezCache::may_pair)
     }
 
-    fn request_authorization(&self, device: ObjectPath<'_>) -> zbus::fdo::Result<()> {
-        log::debug!("bluez agent authorizing device {device}");
-        Ok(())
+    fn request_authorization(&self, device: ObjectPath<'_>) -> Result<(), BluezAgentError> {
+        self.decide("pairing", &device, BluezCache::may_pair)
     }
 }
 
@@ -136,6 +174,7 @@ struct DeviceProps {
     alias: Option<String>,
     icon: Option<String>,
     paired: bool,
+    trusted: bool,
     connected: bool,
     rssi: Option<i16>,
 }
@@ -177,6 +216,9 @@ impl DeviceProps {
         if let Some(val) = get_bool(props, "Paired") {
             self.paired = val;
         }
+        if let Some(val) = get_bool(props, "Trusted") {
+            self.trusted = val;
+        }
         if let Some(val) = get_bool(props, "Connected") {
             self.connected = val;
         }
@@ -202,6 +244,8 @@ struct BluezCache {
     devices: BTreeMap<String, DeviceProps>,
     batteries: BTreeMap<String, u8>,
     connecting: BTreeSet<String>,
+    /// Devices with a `Pair` call in flight that the user started.
+    pairing: BTreeSet<String>,
     last_error: Option<String>,
     last_emitted: Option<BluetoothState>,
 }
@@ -212,6 +256,21 @@ impl BluezCache {
         self.devices.clear();
         self.batteries.clear();
         self.connecting.clear();
+        self.pairing.clear();
+    }
+
+    /// Whether a pairing request from `path` answers the user's own click on that device.
+    fn may_pair(&self, path: &str) -> bool {
+        self.pairing.contains(path)
+    }
+
+    /// Whether `path` may use a service: the user is connecting to it, or paired and trusts it.
+    fn may_use_service(&self, path: &str) -> bool {
+        self.connecting.contains(path)
+            || self
+                .devices
+                .get(path)
+                .is_some_and(|device| device.paired && device.trusted)
     }
 
     fn replace_from_managed_objects(&mut self, objects: &ManagedObjects) {
@@ -227,6 +286,7 @@ impl BluezCache {
 
         self.connecting
             .retain(|path| self.devices.contains_key(path));
+        self.pairing.retain(|path| self.devices.contains_key(path));
     }
 
     fn active_adapter(&self) -> Option<(&str, &AdapterProps)> {
@@ -274,6 +334,7 @@ impl BluezCache {
                 DEVICE_IFACE => {
                     self.devices.remove(path);
                     self.connecting.remove(path);
+                    self.pairing.remove(path);
                 }
                 BATTERY_IFACE => {
                     self.batteries.remove(path);
@@ -435,16 +496,27 @@ impl BluezInner {
         }
     }
 
-    fn set_connecting(&self, path: &str, connecting: bool) {
-        {
+    /// Marks `path` as connecting or not. Returns `false` if it already was.
+    fn set_connecting(&self, path: &str, connecting: bool) -> bool {
+        let changed = {
             let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             if connecting {
-                cache.connecting.insert(path.to_string());
+                cache.connecting.insert(path.to_string())
             } else {
-                cache.connecting.remove(path);
+                cache.connecting.remove(path)
             }
-        }
+        };
         self.emit_if_changed(false);
+        changed
+    }
+
+    fn set_pairing(&self, path: &str, pairing: bool) {
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if pairing {
+            cache.pairing.insert(path.to_string());
+        } else {
+            cache.pairing.remove(path);
+        }
     }
 
     fn clear_error(&self) {
@@ -512,7 +584,10 @@ async fn run_watcher(inner: Arc<BluezInner>) {
 
     *inner.conn.lock().unwrap_or_else(|e| e.into_inner()) = Some(conn.clone());
 
-    if let Err(err) = conn.object_server().at(AGENT_PATH, LabbarBluezAgent).await {
+    let agent = LabbarBluezAgent {
+        inner: Arc::clone(&inner),
+    };
+    if let Err(err) = conn.object_server().at(AGENT_PATH, agent).await {
         log::warn!("failed to export org.bluez.Agent1 at {AGENT_PATH}: {err}");
     }
 
@@ -910,9 +985,15 @@ impl BluetoothBackend for BluezBackend {
                 Ok(c) => c,
                 Err(e) => return Err(inner.record_error(e)),
             };
-            inner.set_connecting(&path, true);
+            if !inner.set_connecting(&path, true) {
+                // A repeated click must not end the approval of the attempt already in flight.
+                return Ok(());
+            }
             let result = async {
-                if let Err(err) = call_no_args(&conn, &path, DEVICE_IFACE, "Pair").await {
+                inner.set_pairing(&path, true);
+                let paired = call_no_args(&conn, &path, DEVICE_IFACE, "Pair").await;
+                inner.set_pairing(&path, false);
+                if let Err(err) = paired {
                     if !is_already_exists_error(&err) {
                         return Err(BackendError::Dbus(err.to_string()));
                     }
@@ -1139,5 +1220,40 @@ mod tests {
             "org.bluez.Error.NotReady",
             "Resource Not Ready"
         ));
+    }
+
+    #[test]
+    fn agent_approves_only_devices_the_user_picked_or_trusts() {
+        let mut cache = BluezCache::default();
+        for (path, paired, trusted) in [
+            ("/dev/stranger", false, false),
+            ("/dev/picked", false, false),
+            ("/dev/trusted", true, true),
+            ("/dev/untrusted", true, false),
+        ] {
+            let props = HashMap::from([
+                ("Paired".to_string(), prop_bool(paired)),
+                ("Trusted".to_string(), prop_bool(trusted)),
+            ]);
+            cache.apply_interface_props(path, DEVICE_IFACE, &props);
+        }
+
+        cache.pairing.insert("/dev/picked".into());
+        cache.connecting.insert("/dev/picked".into());
+
+        assert!(cache.may_pair("/dev/picked"));
+        assert!(cache.may_use_service("/dev/picked"));
+        assert!(cache.may_use_service("/dev/trusted"));
+        assert!(!cache.may_pair("/dev/trusted"));
+        assert!(!cache.may_use_service("/dev/untrusted"));
+        for path in ["/dev/stranger", "/dev/unknown"] {
+            assert!(!cache.may_pair(path));
+            assert!(!cache.may_use_service(path));
+        }
+
+        // The approval ends with the pairing attempt or when the device disappears.
+        cache.apply_interfaces_removed("/dev/picked", &[DEVICE_IFACE.to_string()]);
+        assert!(!cache.may_pair("/dev/picked"));
+        assert!(!cache.may_use_service("/dev/picked"));
     }
 }
