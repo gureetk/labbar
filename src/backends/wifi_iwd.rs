@@ -464,7 +464,8 @@ impl IwdShared {
             }
         };
 
-        let Some(paths) = find_station_paths(&objects) else {
+        let current = self.current_station();
+        let Some(paths) = find_station_paths(&objects, current.as_ref()) else {
             log::debug!("no iwd station device found");
             self.emit_unavailable();
             return None;
@@ -683,9 +684,10 @@ async fn run_event_loop(conn: Connection, shared: Arc<IwdShared>) {
                 if ifaces.contains_key(IWD_AGENT_MANAGER_IFACE) {
                     let _ = shared.ensure_agent_registered().await;
                 }
-                let adds_station = ifaces.contains_key(IWD_DEVICE_IFACE)
-                    || ifaces.contains_key(IWD_STATION_IFACE);
-                if active_paths.is_none() && adds_station {
+                // `iwd` re-creates `Station` on the active device after it is powered back on.
+                let adds_station = ifaces.contains_key(IWD_STATION_IFACE)
+                    || (active_paths.is_none() && ifaces.contains_key(IWD_DEVICE_IFACE));
+                if adds_station {
                     let _ = shared.ensure_agent_registered().await;
                     let next_paths = shared.rediscover_and_emit(false).await;
                     if next_paths != active_paths {
@@ -953,24 +955,38 @@ async fn unregister_and_remove_agent(
     }
 }
 
-fn find_station_paths(objects: &ManagedObjects) -> Option<StationPaths> {
-    let mut entries: Vec<_> = objects.iter().collect();
-    entries.sort_by_key(|(path, _)| path.as_str());
+/// Selects the station-mode device labbar controls.
+///
+/// `iwd` drops the `Station` interface while a device is powered off, so a device counts by its
+/// `Mode` alone; otherwise switching Wi-Fi off would leave nothing to switch back on. Keeps
+/// `current` while it is still a station-mode device, then prefers a device that is powered on.
+fn find_station_paths(
+    objects: &ManagedObjects,
+    current: Option<&StationPaths>,
+) -> Option<StationPaths> {
+    let is_station_device = |ifaces: &HashMap<_, HashMap<String, OwnedValue>>| {
+        ifaces
+            .get(IWD_DEVICE_IFACE)
+            .is_some_and(|props| get_str(props, "Mode") == Some("station"))
+    };
 
-    for (path, ifaces) in entries {
-        let Some(device_props) = ifaces.get(IWD_DEVICE_IFACE) else {
-            continue;
-        };
-        if get_str(device_props, "Mode") == Some("station")
-            && ifaces.contains_key(IWD_STATION_IFACE)
+    if let Some(paths) = current {
+        if objects
+            .get(&paths.device_path)
+            .is_some_and(is_station_device)
         {
-            return Some(StationPaths {
-                device_path: path.clone(),
-                station_path: path.clone(),
-            });
+            return Some(paths.clone());
         }
     }
-    None
+
+    objects
+        .iter()
+        .filter(|(_, ifaces)| is_station_device(ifaces))
+        .min_by_key(|(path, ifaces)| (!ifaces.contains_key(IWD_STATION_IFACE), path.as_str()))
+        .map(|(path, _)| StationPaths {
+            device_path: path.clone(),
+            station_path: path.clone(),
+        })
 }
 
 fn build_network_from_props(
@@ -1103,6 +1119,8 @@ fn should_replace_network(existing: &WifiNetwork, candidate: &WifiNetwork) -> bo
 
 #[cfg(test)]
 mod tests {
+    use zbus::names::OwnedInterfaceName;
+
     use super::*;
 
     fn make_net(
@@ -1209,5 +1227,71 @@ mod tests {
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].id, "/n/b");
         assert!(out[0].known);
+    }
+
+    /// Builds a managed device object, with a `Station` interface only while powered (as `iwd` does).
+    fn add_device(objects: &mut ManagedObjects, path: &str, mode: &str, powered: bool) {
+        let props = HashMap::from([
+            ("Mode".to_owned(), owned(Value::from(mode))),
+            ("Powered".to_owned(), owned(Value::from(powered))),
+        ]);
+        let mut ifaces = HashMap::from([(iface(IWD_DEVICE_IFACE), props)]);
+        if powered && mode == "station" {
+            ifaces.insert(iface(IWD_STATION_IFACE), HashMap::new());
+        }
+        objects.insert(OwnedObjectPath::try_from(path).unwrap(), ifaces);
+    }
+
+    fn owned(value: Value<'_>) -> OwnedValue {
+        value.try_to_owned().unwrap()
+    }
+
+    fn iface(name: &'static str) -> OwnedInterfaceName {
+        InterfaceName::from_static_str(name).unwrap().into()
+    }
+
+    fn device_path(paths: Option<StationPaths>) -> Option<String> {
+        paths.map(|paths| paths.device_path.as_str().to_owned())
+    }
+
+    #[test]
+    fn find_station_paths_keeps_powered_off_device() {
+        let mut objects = ManagedObjects::new();
+        add_device(&mut objects, "/phy0/ap", "ap", true);
+        assert_eq!(find_station_paths(&objects, None), None);
+
+        add_device(&mut objects, "/phy0/wlan0", "station", false);
+        assert_eq!(
+            device_path(find_station_paths(&objects, None)).as_deref(),
+            Some("/phy0/wlan0")
+        );
+    }
+
+    #[test]
+    fn find_station_paths_prefers_current_then_powered_device() {
+        let mut objects = ManagedObjects::new();
+        add_device(&mut objects, "/phy0/wlan0", "station", false);
+        add_device(&mut objects, "/phy1/wlan1", "station", true);
+
+        let selected = find_station_paths(&objects, None);
+        assert_eq!(
+            device_path(selected.clone()).as_deref(),
+            Some("/phy1/wlan1")
+        );
+
+        // Switching the selected device off must not jump to another one.
+        add_device(&mut objects, "/phy0/wlan0", "station", true);
+        add_device(&mut objects, "/phy1/wlan1", "station", false);
+        assert_eq!(
+            device_path(find_station_paths(&objects, selected.as_ref())).as_deref(),
+            Some("/phy1/wlan1")
+        );
+
+        // Once it leaves station mode, the other device takes over.
+        add_device(&mut objects, "/phy1/wlan1", "ap", true);
+        assert_eq!(
+            device_path(find_station_paths(&objects, selected.as_ref())).as_deref(),
+            Some("/phy0/wlan0")
+        );
     }
 }
