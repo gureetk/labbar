@@ -34,8 +34,30 @@ pub fn clamp_popup_size(width: u32, height: u32) -> (u32, u32) {
     (width.max(1), height.clamp(1, MAX_POPUP_HEIGHT))
 }
 
+/// Which corner or edge of the clicked widget the popover hangs from, and which way it grows.
+fn placement(
+    kind: PopupKind,
+    anchor_rect: Rect,
+    bar_width: u32,
+) -> (xdg_positioner::Anchor, xdg_positioner::Gravity) {
+    use xdg_positioner::{Anchor, Gravity};
+
+    if kind == PopupKind::Calendar {
+        // The clock sits in the middle of the bar.
+        return (Anchor::Bottom, Gravity::Bottom);
+    }
+    // Right-side widgets align their popup's top-right corner with the widget's bottom-right.
+    let is_right_half = anchor_rect.x + anchor_rect.width * 0.5 >= (bar_width as f32) * 0.5;
+    if is_right_half {
+        (Anchor::BottomRight, Gravity::BottomLeft)
+    } else {
+        (Anchor::BottomLeft, Gravity::BottomRight)
+    }
+}
+
 fn build_positioner(
     xdg_shell: &XdgShell,
+    kind: PopupKind,
     width: u32,
     height: u32,
     anchor_rect: Rect,
@@ -47,15 +69,9 @@ fn build_positioner(
     let (ax, ay, aw, ah) = anchor_rect.to_anchor_i32();
     positioner.set_anchor_rect(ax, ay, aw, ah);
 
-    // Right-side widgets align their popup's top-right corner with the widget's bottom-right.
-    let is_right_half = anchor_rect.x + anchor_rect.width * 0.5 >= (bar_width as f32) * 0.5;
-    if is_right_half {
-        positioner.set_anchor(xdg_positioner::Anchor::BottomRight);
-        positioner.set_gravity(xdg_positioner::Gravity::BottomLeft);
-    } else {
-        positioner.set_anchor(xdg_positioner::Anchor::BottomLeft);
-        positioner.set_gravity(xdg_positioner::Gravity::BottomRight);
-    }
+    let (anchor, gravity) = placement(kind, anchor_rect, bar_width);
+    positioner.set_anchor(anchor);
+    positioner.set_gravity(gravity);
     positioner.set_offset(0, 6);
     positioner.set_constraint_adjustment(
         xdg_positioner::ConstraintAdjustment::SlideX
@@ -123,7 +139,7 @@ impl ActivePopup {
         let view = create_popup_view(kind);
         let (raw_w, raw_h) = view.desired_size(state);
         let (width, height) = clamp_popup_size(raw_w, raw_h);
-        let positioner = build_positioner(xdg_shell, width, height, anchor_rect, bar_width)?;
+        let positioner = build_positioner(xdg_shell, kind, width, height, anchor_rect, bar_width)?;
 
         let surface = compositor.create_surface(qh);
         let viewport = viewporter.map(|vp| vp.get_viewport(&surface, qh, ()));
@@ -211,6 +227,7 @@ impl ActivePopup {
         if self.popup.xdg_popup().version() >= 3 {
             match build_positioner(
                 xdg_shell,
+                self.kind,
                 desired_w,
                 desired_h,
                 self.anchor_rect,
@@ -304,6 +321,22 @@ impl Drop for ActivePopup {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn calendar_is_centered_and_other_popovers_hang_from_the_near_corner() {
+        use xdg_positioner::{Anchor, Gravity};
+        let clock = Rect::new(570.0, 6.0, 140.0, 30.0);
+        let battery = Rect::new(1180.0, 6.0, 50.0, 30.0);
+
+        assert_eq!(
+            placement(PopupKind::Calendar, clock, 1280),
+            (Anchor::Bottom, Gravity::Bottom)
+        );
+        assert_eq!(
+            placement(PopupKind::ControlCenter, battery, 1280),
+            (Anchor::BottomRight, Gravity::BottomLeft)
+        );
+    }
 
     #[test]
     fn clamp_popup_size_enforces_min_one_and_max_height() {

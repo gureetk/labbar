@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -282,6 +283,32 @@ impl TextRenderer {
         }
     }
 
+    /// Shortens `text` with an ellipsis so it fits in `max_width` logical pixels.
+    pub fn fit_line<'a>(
+        &mut self,
+        text: &'a str,
+        max_width: f32,
+        font_family: &str,
+        size: f32,
+        bold: bool,
+        scale: f32,
+    ) -> Cow<'a, str> {
+        if self.measure_line(text, font_family, size, bold, scale).0 <= max_width {
+            return Cow::Borrowed(text);
+        }
+        let shortened = |end: usize| format!("{}…", text[..end].trim_end());
+        let ends: Vec<usize> = text.char_indices().map(|(at, _)| at).collect();
+        let fitting = ends.partition_point(|&end| {
+            self.measure_line(&shortened(end), font_family, size, bold, scale)
+                .0
+                <= max_width
+        });
+        match fitting.checked_sub(1) {
+            Some(last) => Cow::Owned(shortened(ends[last])),
+            None => Cow::Borrowed(""),
+        }
+    }
+
     /// Draws a single line centered horizontally and vertically inside `rect`.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_text_centered(
@@ -399,6 +426,24 @@ mod tests {
         let dst = PremultipliedColorU8::from_rgba(10, 20, 30, 200).unwrap();
         let out = blend_over(dst, 255, 127, 107, 0);
         assert_eq!(out, dst);
+    }
+
+    #[test]
+    fn fit_line_shortens_only_text_that_is_too_wide() {
+        let mut text = TextRenderer::new();
+        let line = "Download finished: alpine-uboot-edge-aarch64.tar.gz";
+        let mut fit = |max| {
+            let fitted = text.fit_line(line, max, "sans-serif", 13.0, false, 1.0);
+            let (width, _) = text.measure_line(&fitted, "sans-serif", 13.0, false, 1.0);
+            assert!(width <= max, "{fitted:?} is {width}px wide, limit {max}px");
+            fitted
+        };
+
+        assert_eq!(fit(10_000.0), line);
+        let short = fit(120.0);
+        let start = short.strip_suffix('…').unwrap();
+        assert!(start.len() > 5 && line.starts_with(start));
+        assert_eq!(fit(1.0), "");
     }
 
     #[test]

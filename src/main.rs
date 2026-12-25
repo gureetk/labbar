@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use chrono::Local;
 use labbar::backends::{
-    AudioBackend, BackendEvent, Backends, BrightnessState, PowerBackend, sysfs,
+    AudioBackend, BackendEvent, Backends, BrightnessState, PowerBackend, notifications, sysfs,
 };
 use labbar::scripts;
 use labbar::state::{AppState, PopupKind, UiAction, duration_until_next_minute};
@@ -292,6 +292,16 @@ fn spawn_dnd_query(backend_tx: mpsc::UnboundedSender<BackendEvent>) {
     });
 }
 
+fn spawn_notifications_query(backend_tx: mpsc::UnboundedSender<BackendEvent>) {
+    tokio::spawn(async move {
+        let items = notifications::recent()
+            .await
+            .inspect_err(|err| log::warn!("failed to read recent notifications: {err}"))
+            .ok();
+        let _ = backend_tx.send(BackendEvent::NotificationsUpdated(items));
+    });
+}
+
 fn spawn_audio_refresh(audio: &Arc<dyn AudioBackend>) {
     let audio = Arc::clone(audio);
     tokio::spawn(async move {
@@ -453,6 +463,9 @@ fn process_ui_actions(
                     let dnd = scripts::toggle_dnd().await;
                     let _ = tx.send(BackendEvent::DndUpdated(dnd));
                 });
+            }
+            UiAction::RefreshNotifications => {
+                spawn_notifications_query(backend_tx.clone());
             }
             UiAction::ActivateWorkspace(id) => {
                 wayland.activate_workspace(id);
@@ -665,7 +678,6 @@ fn process_ui_actions(
                     };
                     if bri.current != raw {
                         bri.current = raw;
-                        wayland.app.bar_dirty = true;
                         wayland
                             .app
                             .mark_popup_dirty_if_open(PopupKind::ControlCenter);
@@ -691,7 +703,6 @@ fn process_ui_actions(
                     let device = bri.device.clone();
                     if bri.current != target {
                         bri.current = target;
-                        wayland.app.bar_dirty = true;
                         wayland
                             .app
                             .mark_popup_dirty_if_open(PopupKind::ControlCenter);
@@ -846,7 +857,6 @@ fn handle_backend_event(wayland: &mut WaylandState, conn: &Connection, event: Ba
         BackendEvent::DisplayBrightnessUpdated(bri) => {
             if wayland.app.display_brightness != bri {
                 wayland.app.display_brightness = bri;
-                wayland.app.bar_dirty = true;
                 wayland
                     .app
                     .mark_popup_dirty_if_open(PopupKind::ControlCenter);
@@ -867,6 +877,12 @@ fn handle_backend_event(wayland: &mut WaylandState, conn: &Connection, event: Ba
                 wayland
                     .app
                     .mark_popup_dirty_if_open(PopupKind::ControlCenter);
+            }
+        }
+        BackendEvent::NotificationsUpdated(items) => {
+            if wayland.app.notifications != items {
+                wayland.app.notifications = items;
+                wayland.app.mark_popup_dirty_if_open(PopupKind::Calendar);
             }
         }
         BackendEvent::RequestFuzzelPassword { ssid, reply } => {

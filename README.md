@@ -26,14 +26,13 @@ Floating translucent dark pills (`#16161e` @ 92% opacity, `10px` radius) with co
 | **Left** | **Apps** pill | Launch `scripts.launcher` (`fuzzel`) | — | — | — |
 | **Left** | **Workspaces** (`ext_workspace_v1`) | Switch workspace | — | — | — |
 | **Left** | **Taskbar** (`wlr-foreign-toplevel`) *(collapses when empty; caps before clock with `+N`)* | Focus / minimize toggle | — | Close window | — |
-| **Center** | **Clock** (`ddd MMM d  h:mm a`) | Launch `scripts.notifications` | — | — | — |
+| **Center** | **Clock** (`ddd MMM d  h:mm a`) | Open Calendar popover | Launch `scripts.notifications` | — | — |
 | **Center** | **DND** pill *(visible only when active)* | Toggle Do Not Disturb (`makoctl`) | — | — | — |
 | **Right** | **Wi-Fi** | Open Wi-Fi popover | Toggle Wi-Fi power | — | — |
 | **Right** | **Bluetooth** | Open Bluetooth popover | Toggle Bluetooth power | — | — |
 | **Right** | **Volume** | Open Audio popover | Toggle mute | — | Volume ±5% + `osd.sh volume` |
-| **Right** | **Brightness** | Open Control Center popover | — | — | Brightness ±5% + `osd.sh brightness` |
-| **Right** | **Battery** (5-level icon + `%`) | Open Control Center popover | — | — | — |
-| **Right** | **Sliders** pill | Open Control Center popover | — | — | — |
+| **Right** | **Battery** (5-level icon + `%`) | Open Control Center popover | — | — | Brightness ±5% + `osd.sh brightness` |
+| **Right** | **Sliders** pill | Open Control Center popover | — | — | Brightness ±5% + `osd.sh brightness` |
 
 ---
 
@@ -45,6 +44,7 @@ All popovers anchor natively to the clicked bar widget, grab focus so clicking o
 - **Bluetooth (`org.bluez`):** Power & scan toggles (automatically calls `StopDiscovery` on close to prevent background radio drain), paired devices with live `Battery1` percentages, and one-click pair + connect for discovered devices (with built-in `NoInputNoOutput` `Agent1`, which rejects pairing requests you didn't start).
 - **Audio (`wpctl`):** Smooth throttled coral drag sliders (<= 20 Hz + guaranteed final write on release), mute toggles, and selectable output sinks / input sources.
 - **Control Center (`sysfs` + `org.freedesktop.login1`):** Display & keyboard brightness drag sliders (auto-hidden if hardware lacks a backlight), direct-sysfs battery telemetry card (percentage, status badge, wattage, and ETA), and a 2×4 quick-action grid (**Do Not Disturb**, **Screenshot**, **Display Scale**, **Keybinds**, **Lock**, immediate **Suspend**, and two-step 3-second `"Confirm?"` guards on **Reboot** and **Power Off**).
+- **Calendar (`mako`):** Month view with today highlighted and buttons to browse months, above the recent notifications (newest first, including ones hidden by Do Not Disturb). The list is read from mako each time the popover opens. mako keeps 5 past notifications by default; set `max-history=20` in `~/.config/mako/config` for more.
 
 ---
 
@@ -58,7 +58,7 @@ All popovers anchor natively to the clicked bar widget, grab focus so clicking o
   - `bluez` (Bluetooth)
   - `wireplumber` / `wpctl` (Audio)
   - `elogind` or `systemd-logind` (backlight writes & power actions)
-  - `fuzzel` (app launcher & Wi-Fi passphrase prompt) and `makoctl` (Do Not Disturb state)
+  - `fuzzel` (app launcher & Wi-Fi passphrase prompt) and `mako` with `makoctl` (recent notifications and Do Not Disturb state)
 
 ---
 
@@ -125,7 +125,7 @@ ldd target/release/labbar
 PID=$(pidof labbar)
 grep -E '^(Rss|Pss|Private_Dirty):' /proc/$PID/smaps_rollup
 
-# 3. Zero-idle popup shm teardown (open all 4 popovers, close them, then check)
+# 3. Zero-idle popup shm teardown (open all 5 popovers, close them, then check)
 ls -l /proc/$PID/fd | grep memfd
 grep -E '^(Rss|Pss):' /proc/$PID/smaps_rollup
 

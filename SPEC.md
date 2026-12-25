@@ -57,7 +57,7 @@ panic = "abort"
    * **Middle-click:** `close()`.
 4. **Native Integrated Popovers (`xdg_popup`):**
    * Spawn via `zwlr_layer_surface_v1::get_popup(xdg_popup, positioner)`.
-   * Anchor `xdg_positioner` to the clicked bar widget's bounding rectangle (`Gravity::Bottom`, `Anchor::BottomRight` for right-side widgets).
+   * Anchor `xdg_positioner` to the clicked bar widget's bounding rectangle (`Gravity::Bottom`, `Anchor::BottomRight` for right-side widgets, `Anchor::Bottom` for the centered clock).
    * Set the bar's keyboard interactivity to `Exclusive` just before opening the popup and back to `None` on close, so `Esc` reaches `labbar` and closes the popup. The popup grab alone does not move keyboard focus.
    * Call `xdg_popup::grab(seat, serial)` so clicking anywhere outside the popup triggers `popup_done`, which destroys the popup and drops its dedicated `wl_shm` `SlotPool`.
 
@@ -105,16 +105,15 @@ Loaded on startup (falling back to compiled-in defaults above) so colors, bar he
   * Workspaces pill (`1 2 3 4`) → clickable `ext-workspace-v1` pills (coral active highlight)
   * Taskbar pill → full-color app icons (`wlr-foreign-toplevel-management`, hidden when empty)
 * **Center:**
-  * Clock pill (`ddd MMM d  h:mm a`, waking strictly on minute boundaries) → left-click spawns `scripts.notifications` (`~/.config/labwc/scripts/notifications.sh`)
+  * Clock pill (`ddd MMM d  h:mm a`, waking strictly on minute boundaries) → left-click opens **Calendar Popover**; right-click spawns `scripts.notifications` (`~/.config/labwc/scripts/notifications.sh`)
   * DND pill (only visible when `makoctl mode` contains `do-not-disturb`, amber bell icon) → left-click toggles DND
 * **Right:**
   * **Unified Status Cluster pill** (`7px` padding per item):
     * **Wi-Fi** → left-click opens **Wi-Fi Popover**; right-click toggles Wi-Fi power
     * **Bluetooth** → left-click opens **Bluetooth Popover**; right-click toggles BT power
     * **Volume** → left-click opens **Audio Popover**; right-click toggles mute; scroll adjusts volume + triggers `osd.sh volume`
-    * **Brightness** → left-click opens **Control Center Popover**; scroll adjusts brightness + triggers `osd.sh brightness`
-    * **Battery** → left-click opens **Control Center Popover**
-  * **Sliders pill** → left-click opens **Control Center Popover**
+    * **Battery** → left-click opens **Control Center Popover**; scroll adjusts brightness + triggers `osd.sh brightness`
+  * **Sliders pill** → left-click opens **Control Center Popover**; scroll adjusts brightness like Battery
 
 ### Popover Specifications
 1. **Wi-Fi Popover:**
@@ -130,3 +129,6 @@ Loaded on startup (falling back to compiled-in defaults above) so colors, bar he
    * **Display & Keyboard Brightness:** Coral drag sliders reading `/sys/class/backlight/*` and `/sys/class/leds/*kbd_backlight*`, writing via `org.freedesktop.login1.Session.SetBrightness` (no root/polkit required).
    * **Battery Card:** Reads `/sys/class/power_supply/*` directly (`capacity`, `status`, `energy_now`/`power_now` or `charge_now`/`current_now` + `voltage_now`) for percentage, wattage, and time remaining—zero `upower` dependency. Instant plug/unplug via `NETLINK_KOBJECT_UEVENT` + refresh on minute boundary.
    * **Quick Action Grid:** Do Not Disturb toggle (`makoctl`), Screenshot (`screenshot.sh`), Display Scale (`scale.sh`), Keybinds (`keybinds.sh`), Lock (`lock.sh`), Suspend (immediate), Reboot & Power Off (two-step `"Confirm?"` 3-second inline confirm via `org.freedesktop.login1.Manager`).
+5. **Calendar Popover:**
+   * **Calendar:** Six-week month grid starting on Sunday, with today in coral, previous/next month buttons, and a **Today** button while another month is shown.
+   * **Notifications:** `fr.emersion.Mako` `ListNotifications` + `ListHistory` over the session D-Bus, newest first, one line each for summary and body. Read once each time the popover opens over a connection that is closed again right away, so nothing listens while idle. Never auto-starts mako. Volume and brightness pop-ups from `osd.sh` (app name `osd`) are left out.

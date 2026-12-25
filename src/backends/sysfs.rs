@@ -171,7 +171,7 @@ fn parse_battery_dir(entry: &Path) -> BatteryState {
 
     let watts_f64 = power_now
         .map(|p| p / 1e6)
-        .or_else(|| match (current_now, voltage_now) {
+        .or(match (current_now, voltage_now) {
             (Some(i), Some(v)) => Some((i * v) / 1e12),
             _ => None,
         });
