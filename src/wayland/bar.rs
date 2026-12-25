@@ -1,9 +1,13 @@
 use smithay_client_toolkit::{
+    compositor::FrameCallbackData,
     shell::{WaylandSurface, wlr_layer::LayerSurface},
     shm::{Shm, slot::SlotPool},
 };
 use tiny_skia::{Color, Pixmap};
-use wayland_client::protocol::{wl_shm, wl_surface::WlSurface};
+use wayland_client::{
+    Dispatch, QueueHandle,
+    protocol::{wl_callback::WlCallback, wl_shm, wl_surface::WlSurface},
+};
 use wayland_protocols::wp::{
     fractional_scale::v1::client::wp_fractional_scale_v1::WpFractionalScaleV1,
     viewporter::client::wp_viewport::WpViewport,
@@ -26,6 +30,8 @@ pub struct BarSurface {
     /// Scale stored in Wayland 1/120th units (`120` = 1.0x, `180` = 1.5x, `240` = 2.0x).
     pub scale_120: u32,
     pub configured: bool,
+    /// `true` from a commit until the compositor is ready for the next frame.
+    pub frame_pending: bool,
     pub layout: BarLayout,
 }
 
@@ -51,6 +57,7 @@ impl BarSurface {
             height: initial_height,
             scale_120: 120,
             configured: false,
+            frame_pending: false,
             layout: BarLayout::default(),
         })
     }
@@ -87,7 +94,10 @@ impl BarSurface {
     }
 
     /// Renders the bar into its `wl_shm` buffer and commits once (strict dirty-flag rule).
-    pub fn render(&mut self, state: &AppState, text: &mut TextRenderer) {
+    pub fn render<D>(&mut self, state: &AppState, text: &mut TextRenderer, qh: &QueueHandle<D>)
+    where
+        D: Dispatch<WlCallback, FrameCallbackData> + 'static,
+    {
         if !self.configured || self.width == 0 || self.height == 0 {
             return;
         }
@@ -146,7 +156,9 @@ impl BarSurface {
             log::error!("failed to attach bar buffer: {err}");
             return;
         }
+        surface.frame(qh, FrameCallbackData(surface.clone()));
         surface.commit();
+        self.frame_pending = true;
     }
 }
 

@@ -57,6 +57,12 @@ pub trait PopupView {
         PopupOutcome::default()
     }
 
+    /// Whether a slider is being dragged. The popover then keeps receiving pointer motion and the
+    /// button release, in its own coordinates, even while the pointer is over the bar.
+    fn is_dragging(&self) -> bool {
+        false
+    }
+
     /// Invoked immediately after the popup opens so views can request fresh backend state
     /// (e.g., `AudioRefresh`, `WifiScan`, or `RefreshExternalState`).
     fn on_open(&mut self, _state: &AppState) -> Vec<UiAction> {

@@ -1,28 +1,82 @@
 use std::io::ErrorKind;
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 
 use tokio::process::Command;
-use tokio::sync::mpsc;
+use tokio::sync::{Mutex as AsyncMutex, mpsc};
 
 use crate::backends::{AudioBackend, AudioNode, AudioState, BackendError, BackendEvent, BoxFuture};
 
 const DEFAULT_SINK: &str = "@DEFAULT_AUDIO_SINK@";
 const DEFAULT_SOURCE: &str = "@DEFAULT_AUDIO_SOURCE@";
 
+/// Volume changes waiting for the running `wpctl` call to finish.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+struct PendingVolume {
+    /// Absolute volume to set. A newer value replaces an older one.
+    target: Option<f32>,
+    /// Relative change to apply. Steps that arrive while waiting add up.
+    delta: f32,
+}
+
+impl PendingVolume {
+    fn set(&mut self, volume: f32) {
+        *self = Self {
+            target: Some(volume),
+            delta: 0.0,
+        };
+    }
+
+    fn adjust(&mut self, delta: f32) {
+        if !delta.is_finite() {
+            return;
+        }
+        match &mut self.target {
+            Some(target) => *target = (*target + delta).clamp(0.0, 1.0),
+            None => self.delta += delta,
+        }
+    }
+
+    /// Takes the waiting change as a `wpctl set-volume` argument, if there is one.
+    fn take_arg(&mut self) -> Option<String> {
+        let Self { target, delta } = std::mem::take(self);
+        match target {
+            Some(volume) => Some(format_volume_arg(volume)),
+            // Opposite steps can leave a rounding error that must not become a 1% change.
+            None if delta.abs() < 0.005 => None,
+            None => format_delta_arg(delta),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct PendingVolumes {
+    sink: PendingVolume,
+    source: PendingVolume,
+}
+
 /// Audio backend wrapping the `wpctl` CLI (PipeWire / WirePlumber).
 ///
 /// Event-driven only: runs short-lived `wpctl` subprocesses on explicit refreshes
 /// or mutations, with zero background polling loops or listener daemons.
+///
+/// `wpctl` calls run one at a time in request order. Volume changes that arrive meanwhile are
+/// merged, so a slow `wpctl` can neither fall behind a drag nor apply an old value last.
 #[derive(Debug, Clone, Default)]
 pub struct WpctlAudioBackend {
     event_tx: Option<mpsc::UnboundedSender<BackendEvent>>,
+    pending: Arc<Mutex<PendingVolumes>>,
+    running: Arc<AsyncMutex<()>>,
 }
 
 impl WpctlAudioBackend {
     /// Creates a new `wpctl` audio backend, optionally emitting
     /// [`BackendEvent::AudioUpdated`] after every refresh or mutation.
     pub fn new(event_tx: Option<mpsc::UnboundedSender<BackendEvent>>) -> Self {
-        Self { event_tx }
+        Self {
+            event_tx,
+            ..Self::default()
+        }
     }
 
     fn emit_updated(&self, state: &AudioState) {
@@ -84,35 +138,63 @@ impl WpctlAudioBackend {
         state
     }
 
+    fn with_pending<T>(&self, f: impl FnOnce(&mut PendingVolumes) -> T) -> T {
+        f(&mut self.pending.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
     async fn mutate_and_refresh(&self, args: &[&str]) -> Result<(), BackendError> {
-        run_wpctl_mutation(args).await?;
-        let _ = self.refresh_inner().await;
-        Ok(())
+        let _running = self.running.lock().await;
+        let result = run_wpctl_mutation(args).await;
+        self.refresh_inner().await;
+        result
+    }
+
+    /// Queues a volume change and applies everything queued once earlier `wpctl` calls are done.
+    async fn change_volume(
+        &self,
+        change: impl FnOnce(&mut PendingVolumes),
+    ) -> Result<(), BackendError> {
+        self.with_pending(change);
+        let _running = self.running.lock().await;
+
+        let (sink, source) = self.with_pending(|p| (p.sink.take_arg(), p.source.take_arg()));
+        if sink.is_none() && source.is_none() {
+            return Ok(()); // Merged into a request that already ran.
+        }
+
+        let mut result = Ok(());
+        for (node, arg) in [(DEFAULT_SINK, sink), (DEFAULT_SOURCE, source)] {
+            if let Some(arg) = arg {
+                result =
+                    result.and(run_wpctl_mutation(&["set-volume", "-l", "1.0", node, &arg]).await);
+            }
+        }
+
+        // A newer change is already waiting and refreshes after it is applied.
+        let superseded = self.with_pending(|p| {
+            p.sink != PendingVolume::default() || p.source != PendingVolume::default()
+        });
+        if !superseded {
+            self.refresh_inner().await;
+        }
+        result
     }
 }
 
 impl AudioBackend for WpctlAudioBackend {
     fn refresh(&self) -> BoxFuture<'_, Result<AudioState, BackendError>> {
-        Box::pin(async move { Ok(self.refresh_inner().await) })
+        Box::pin(async move {
+            let _running = self.running.lock().await;
+            Ok(self.refresh_inner().await)
+        })
     }
 
     fn set_sink_volume(&self, volume: f32) -> BoxFuture<'_, Result<(), BackendError>> {
-        let value = format_volume_arg(volume);
-        Box::pin(async move {
-            self.mutate_and_refresh(&["set-volume", "-l", "1.0", DEFAULT_SINK, &value])
-                .await
-        })
+        Box::pin(self.change_volume(move |pending| pending.sink.set(volume)))
     }
 
     fn adjust_sink_volume(&self, delta: f32) -> BoxFuture<'_, Result<(), BackendError>> {
-        let step = format_delta_arg(delta);
-        Box::pin(async move {
-            let Some(step) = step else {
-                return Ok(());
-            };
-            self.mutate_and_refresh(&["set-volume", "-l", "1.0", DEFAULT_SINK, &step])
-                .await
-        })
+        Box::pin(self.change_volume(move |pending| pending.sink.adjust(delta)))
     }
 
     fn toggle_sink_mute(&self) -> BoxFuture<'_, Result<(), BackendError>> {
@@ -128,11 +210,7 @@ impl AudioBackend for WpctlAudioBackend {
     }
 
     fn set_source_volume(&self, volume: f32) -> BoxFuture<'_, Result<(), BackendError>> {
-        let value = format_volume_arg(volume);
-        Box::pin(async move {
-            self.mutate_and_refresh(&["set-volume", "-l", "1.0", DEFAULT_SOURCE, &value])
-                .await
-        })
+        Box::pin(self.change_volume(move |pending| pending.source.set(volume)))
     }
 
     fn toggle_source_mute(&self) -> BoxFuture<'_, Result<(), BackendError>> {
@@ -631,5 +709,34 @@ Audio
         let _: &dyn AudioBackend = &backend;
         backend.adjust_sink_volume(0.0).await.unwrap();
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn pending_volume_merges_changes_into_one_write() {
+        let mut pending = PendingVolume::default();
+        assert_eq!(pending.take_arg(), None);
+
+        // Drag: only the latest value matters.
+        pending.set(0.30);
+        pending.set(0.42);
+        assert_eq!(pending.take_arg().as_deref(), Some("0.42"));
+        assert_eq!(pending, PendingVolume::default());
+
+        // Scroll: steps add up, and opposite steps cancel out.
+        for _ in 0..6 {
+            pending.adjust(0.05);
+        }
+        assert_eq!(pending.take_arg().as_deref(), Some("30%+"));
+        pending.adjust(0.05);
+        pending.adjust(-0.05);
+        assert_eq!(pending.take_arg(), None);
+
+        // A step on top of a waiting value moves that value; a new value replaces waiting steps.
+        pending.set(0.97);
+        pending.adjust(0.05);
+        assert_eq!(pending.take_arg().as_deref(), Some("1.00"));
+        pending.adjust(0.05);
+        pending.set(0.20);
+        assert_eq!(pending.take_arg().as_deref(), Some("0.20"));
     }
 }

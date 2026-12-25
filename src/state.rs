@@ -70,7 +70,7 @@ pub enum PopupKind {
 }
 
 /// Interactive hit targets rendered on the top bar.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BarHitTarget {
     Apps,
     Workspace(u32),

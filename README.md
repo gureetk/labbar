@@ -42,7 +42,7 @@ Floating translucent dark pills (`#16161e` @ 92% opacity, `10px` radius) with co
 All popovers anchor natively to the clicked bar widget, grab focus so clicking outside or pressing `Esc` closes them immediately, and resize dynamically up to `420px` logical height with clipped internal scrolling:
 
 - **Wi-Fi (`net.connman.iwd`):** Power toggle pill, scan trigger, 4-tier signal bars, lock & connected indicators, and automatic popup dismissal before spawning `fuzzel --dmenu --password` for unknown secured networks. *(Temporary `NetworkManager` shim available behind `--features fedora-test`.)*
-- **Bluetooth (`org.bluez`):** Power & scan toggles (automatically calls `StopDiscovery` on close to prevent background radio drain), paired devices with live `Battery1` percentages, and one-click pair + connect for discovered devices (with built-in `NoInputNoOutput` `Agent1`).
+- **Bluetooth (`org.bluez`):** Power & scan toggles (automatically calls `StopDiscovery` on close to prevent background radio drain), paired devices with live `Battery1` percentages, and one-click pair + connect for discovered devices (with built-in `NoInputNoOutput` `Agent1`, which rejects pairing requests you didn't start).
 - **Audio (`wpctl`):** Smooth throttled coral drag sliders (<= 20 Hz + guaranteed final write on release), mute toggles, and selectable output sinks / input sources.
 - **Control Center (`sysfs` + `org.freedesktop.login1`):** Display & keyboard brightness drag sliders (auto-hidden if hardware lacks a backlight), direct-sysfs battery telemetry card (percentage, status badge, wattage, and ETA), and a 2×4 quick-action grid (**Do Not Disturb**, **Screenshot**, **Display Scale**, **Keybinds**, **Lock**, immediate **Suspend**, and two-step 3-second `"Confirm?"` guards on **Reboot** and **Power Off**).
 
@@ -52,7 +52,7 @@ All popovers anchor natively to the clicked bar widget, grab focus so clicking o
 
 - **Build:** Rust `1.86+` (`cargo`)
 - **Compositor:** `labwc` (or another `wlroots` compositor supporting `zwlr_layer_shell_v1`, `ext_workspace_v1`, and `zwlr_foreign_toplevel_manager_v1`)
-- **Fonts:** `Font Awesome 6 Free` (Solid) and `Font Awesome 6 Brands` for monochrome bar/popover icons
+- **Fonts:** `Font Awesome 6 Free` (Solid) and `Font Awesome 6 Brands` for monochrome bar/popover icons (another installed major version, such as 7 on Alpine, is used if 6 is missing)
 - **System Services (all optional — missing daemons degrade gracefully):**
   - `iwd` (default Wi-Fi backend) or `NetworkManager` (when built with `--features fedora-test`)
   - `bluez` (Bluetooth)

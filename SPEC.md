@@ -11,7 +11,7 @@
 ## 1. Core Architectural Constraints
 
 1. **Strictly CPU-Rendered (`wl_shm`):** Do **not** use `wgpu`, `egui`, `iced`, `slint` (wgpu), or `gtk4-rs`. Initializing an OpenGL/Vulkan context via Mesa/AGX on Apple Silicon pulls ~50–100+ MB of shader compiler libraries into RAM. All rendering must use `tiny-skia` + `cosmic-text` + `resvg` into `wl_shm` pixel buffers.
-2. **Strict Dirty-Flag Rendering (Battery Rule):** `labbar` must be 100% event-driven and sleep at **0% CPU** on `epoll` when idle. Only call `render()` and `commit()` when visible state actually changes (Wayland event, D-Bus signal, pointer hover/drag, `SIGUSR1`, netlink power uevent, or clock minute boundary). **Never** run an unconditional 60 Hz `wl_surface::frame` loop, and schedule the clock timer strictly on the next minute boundary rather than polling every second.
+2. **Strict Dirty-Flag Rendering (Battery Rule):** `labbar` must be 100% event-driven and sleep at **0% CPU** on `epoll` when idle. Only call `render()` and `commit()` when visible state actually changes (Wayland event, D-Bus signal, pointer hover/drag, `SIGUSR1`, netlink power uevent, or clock minute boundary). Draw each surface at most once per compositor frame by requesting a single `wl_surface::frame` callback with each commit. **Never** run an unconditional 60 Hz `wl_surface::frame` loop, and schedule the clock timer strictly on the next minute boundary rather than polling every second.
 3. **Zero-Idle Popup Buffers:** When a popover (`xdg_popup`) closes, destroy the `xdg_popup` surface and drop its dedicated `wl_shm` pixel buffer immediately. Idle memory is limited to the thin top-bar buffer and a bounded icon cache (~10–20 MB total).
 4. **No Custom Text-Input Widget (v1):** Build clickable rows, toggle pills, and drag sliders natively. For entering a new Wi-Fi password, dismiss the active popover first, then spawn `fuzzel --dmenu --password --prompt "Password: "` and pass the result to `iwd`.
 5. **Alpine-First with Removable Fedora Test Shim:** Target `iwd` (`net.connman.iwd`) and `org.freedesktop.login1` (`elogind` / `systemd-logind`) directly. Because `systemd-logind` and `elogind` share the exact same `org.freedesktop.login1` D-Bus API, **only** Wi-Fi differs during Fedora testing. Quarantine the temporary `NetworkManager` fallback in `src/backends/wifi_nm.rs` gated behind `#[cfg(feature = "fedora-test")]` so it can be cleanly deleted after Alpine migration.
@@ -58,7 +58,8 @@ panic = "abort"
 4. **Native Integrated Popovers (`xdg_popup`):**
    * Spawn via `zwlr_layer_surface_v1::get_popup(xdg_popup, positioner)`.
    * Anchor `xdg_positioner` to the clicked bar widget's bounding rectangle (`Gravity::Bottom`, `Anchor::BottomRight` for right-side widgets).
-   * Call `xdg_popup::grab(seat, serial)` so clicking anywhere outside the popup or pressing `Esc` triggers `popup_done`, which destroys the popup and drops its dedicated `wl_shm` `SlotPool`.
+   * Set the bar's keyboard interactivity to `Exclusive` just before opening the popup and back to `None` on close, so `Esc` reaches `labbar` and closes the popup. The popup grab alone does not move keyboard focus.
+   * Call `xdg_popup::grab(seat, serial)` so clicking anywhere outside the popup triggers `popup_done`, which destroys the popup and drops its dedicated `wl_shm` `SlotPool`.
 
 ---
 
@@ -69,7 +70,7 @@ panic = "abort"
 ### Default Geometry & Typography
 * **Bar strip:** Transparent full-width top strip, `30px` pill height, `6px` top margin, `8px` left/right margins, `6px` gap between floating pills.
 * **Pills:** `10px` border radius, `11px` horizontal padding (`3px` for the compact workspace pill; `7px` per item inside the unified right status cluster), `#16161e` at `92%` opacity.
-* **Fonts:** `sans-serif` at `13px` logical for text; `"Font Awesome 6 Free"` / `"Font Awesome 6 Brands"` (bold/solid) for monochrome bar/popover icons.
+* **Fonts:** `sans-serif` at `13px` logical for text; `"Font Awesome 6 Free"` / `"Font Awesome 6 Brands"` for monochrome bar/popover icons, drawn at the closest installed weight (`900` Solid, `400` Brands). If version 6 is missing, the newest installed Font Awesome is used.
 
 ### Default Color Palette (Dark + Coral)
 * `bg`: `#16161e` (bar pills at `0.92` alpha; solid popovers)
@@ -120,7 +121,7 @@ Loaded on startup (falling back to compiled-in defaults above) so colors, bar he
    * **Backend:** `net.connman.iwd` over system D-Bus (default). Temporary `#[cfg(feature = "fedora-test")]` `NetworkManager` backend for Phase 1 testing.
    * **UI:** Header with coral Wi-Fi toggle pill + Scan button; scrollable network list (SSID, lock icon, signal bars, connected checkmark). Unknown secured networks dismiss the popup, spawn `fuzzel --dmenu --password`, and pass the passphrase to `iwd` Agent.
 2. **Bluetooth Popover:**
-   * **Backend:** `org.bluez` over system D-Bus (`Adapter1`, `Device1`, `Battery1`).
+   * **Backend:** `org.bluez` over system D-Bus (`Adapter1`, `Device1`, `Battery1`). The built-in `Agent1` approves only the device the user is pairing or connecting, plus services of trusted devices, and rejects everything else.
    * **UI:** Header with coral Bluetooth toggle pill + Scan toggle (stops discovery automatically on close); paired devices list (name, connected state, battery % if exposed); discovered devices section for one-click pair + connect.
 3. **Audio Popover:**
    * **Backend:** `wpctl` CLI wrapper (refreshes on startup, bar scroll/mute, popover open/actions, or `SIGUSR1`).
