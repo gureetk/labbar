@@ -156,3 +156,9 @@ strace -e trace=epoll_wait -p $PID
 ## Architecture
 
 See [SPEC.md](SPEC.md) for full protocol contracts, visual palette tokens, and CI dependency guardrails.
+
+---
+
+## License
+
+[MIT](LICENSE)

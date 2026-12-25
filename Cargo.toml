@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
 description = "Lightweight strictly CPU-rendered Wayland top bar and control center for labwc"
+license = "MIT"
 
 [features]
 default = []
