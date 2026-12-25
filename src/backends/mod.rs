@@ -89,6 +89,10 @@ pub enum BackendEvent {
         copy: u32,
         formats: Vec<Format>,
     },
+    /// The clipboard became empty a moment ago, after the `copy`th thing was on it.
+    ClipboardEmptied {
+        copy: u32,
+    },
     Failed(Failure),
     /// A new Wi-Fi network needs a password. The sender stops waiting by closing `reply`.
     PasswordNeeded {

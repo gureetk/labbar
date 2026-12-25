@@ -31,16 +31,26 @@ use crate::wayland::WaylandState;
 
 /// Marks what labbar itself put on the clipboard.
 const OWN_TYPE: &str = "application/x-labbar-clipboard";
+/// How long the clipboard has to stay empty before labbar fills it again. Some programs, such as
+/// Chromium, empty it for a moment between two copies, and the second one must not get lost.
+const EMPTY_DELAY: Duration = Duration::from_millis(250);
 /// How long a program may take to hand over what was copied.
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Selection {
+    Filled,
+    /// Became empty less than [`EMPTY_DELAY`] ago.
+    Emptied,
+    Empty,
+}
 
 pub struct ClipboardState {
     manager: Option<ExtDataControlManagerV1>,
     device: Option<ExtDataControlDeviceV1>,
     /// The latest offer and its types. The next event says whether it is for the clipboard.
     offer: Option<(ExtDataControlOfferV1, Vec<String>)>,
-    /// Whether there is nothing to paste right now.
-    is_empty: bool,
+    selection: Selection,
     /// Counts what is put on the clipboard, to tell which of several reads is the latest.
     copies: u32,
     events: mpsc::UnboundedSender<BackendEvent>,
@@ -63,7 +73,7 @@ impl ClipboardState {
             manager,
             device: None,
             offer: None,
-            is_empty: true,
+            selection: Selection::Empty,
             copies: 0,
             events,
         }
@@ -88,27 +98,36 @@ impl ClipboardState {
     }
 
     /// Something was put on the clipboard, or the clipboard became empty.
-    fn on_selection(
-        &mut self,
-        offer: Option<ExtDataControlOfferV1>,
-        app: &mut AppState,
-        qh: &QueueHandle<WaylandState>,
-    ) {
+    fn on_selection(&mut self, offer: Option<ExtDataControlOfferV1>, app: &mut AppState) {
         let types = self.take_offer(offer.as_ref());
-        self.is_empty = offer.is_none();
         let Some(offer) = offer else {
-            let current = app.clipboard.as_ref().and_then(Clipboard::current).cloned();
-            if let Some(item) = current {
-                self.put(item, qh);
-            }
+            self.selection = Selection::Emptied;
+            let (copy, events) = (self.copies, self.events.clone());
+            tokio::spawn(async move {
+                tokio::time::sleep(EMPTY_DELAY).await;
+                let _ = events.send(BackendEvent::ClipboardEmptied { copy });
+            });
             return;
         };
+        self.selection = Selection::Filled;
         if !types.iter().any(|mime| mime == OWN_TYPE) {
             self.copies += 1;
             change(app, |clipboard| clipboard.set_current(None));
             self.read(&offer, types_to_keep(&types));
         }
         offer.destroy();
+    }
+
+    /// Fills the clipboard again if it is still empty after what was on it as the `copy`th thing.
+    pub fn on_emptied(&mut self, copy: u32, app: &AppState, qh: &QueueHandle<WaylandState>) {
+        if copy != self.copies || self.selection != Selection::Emptied {
+            return;
+        }
+        self.selection = Selection::Empty;
+        let current = app.clipboard.as_ref().and_then(Clipboard::current);
+        if let Some(item) = current {
+            self.put(Arc::clone(item), qh);
+        }
     }
 
     /// The types of `offer`, which is no longer the latest one after this.
@@ -160,7 +179,7 @@ impl ClipboardState {
             }
         });
         // The program may have closed right after it handed over the data.
-        if let Some(item) = current.filter(|_| self.is_empty) {
+        if let Some(item) = current.filter(|_| self.selection == Selection::Empty) {
             self.put(item, qh);
         }
     }
@@ -277,7 +296,7 @@ impl Dispatch<ExtDataControlDeviceV1, ()> for WaylandState {
         event: ext_data_control_device_v1::Event,
         _data: &(),
         _conn: &Connection,
-        qh: &QueueHandle<Self>,
+        _qh: &QueueHandle<Self>,
     ) {
         use ext_data_control_device_v1::Event;
         let clipboard = &mut state.clipboard;
@@ -287,7 +306,7 @@ impl Dispatch<ExtDataControlDeviceV1, ()> for WaylandState {
                     unused.destroy();
                 }
             }
-            Event::Selection { id } => clipboard.on_selection(id, &mut state.app, qh),
+            Event::Selection { id } => clipboard.on_selection(id, &mut state.app),
             // The text that is selected right now, for pasting with a middle click.
             Event::PrimarySelection { id } => {
                 clipboard.take_offer(id.as_ref());

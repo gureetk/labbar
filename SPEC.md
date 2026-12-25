@@ -66,7 +66,7 @@ panic = "abort"
    * Call `xdg_popup::grab(seat, serial)` so clicking anywhere outside the popup triggers `popup_done`, which destroys the popup and drops its dedicated `wl_shm` `SlotPool`.
 5. **Clipboard (`ext_data_control_v1`):**
    * Read everything that is put on the clipboard once, at most one text, HTML, file list and image format each, and leave the program that owns it in charge. It can offer more formats than labbar keeps.
-   * When the clipboard becomes empty because that program closed, put the kept item on it. labbar's own offers carry the type `application/x-labbar-clipboard`, so that it does not read them back.
+   * When the clipboard has been empty for 250 ms because that program closed, put the kept item on it. Filling it at once would lose the next copy from programs that empty it between two copies, such as Chromium. labbar's own offers carry the type `application/x-labbar-clipboard`, so that it does not read them back.
    * Never read anything offered with `x-kde-passwordManagerHint`, and do not replace it when it goes away. Ignore the primary selection.
    * Keep at most 20 items and 8 MB, except that the newest item stays up to 32 MB per format. Never write items to disk or to the log.
 

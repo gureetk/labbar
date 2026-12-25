@@ -128,6 +128,10 @@ impl Controller {
                 let WaylandState { clipboard, app, .. } = &mut self.wayland;
                 clipboard.on_copied(copy, formats, app, &self.qh);
             }
+            BackendEvent::ClipboardEmptied { copy } => {
+                let WaylandState { clipboard, app, .. } = &mut self.wayland;
+                clipboard.on_emptied(copy, app, &self.qh);
+            }
             BackendEvent::Failed(failure) => self.show_failure(failure),
             BackendEvent::PasswordNeeded { ssid, reply } => self.ask_password(ssid, reply),
         }
