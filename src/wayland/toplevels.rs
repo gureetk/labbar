@@ -52,7 +52,6 @@ pub fn parse_toplevel_state(bytes: &[u8]) -> (bool, bool) {
 struct StagedToplevel {
     id: u32,
     app_id: String,
-    title: String,
     activated: bool,
     minimized: bool,
     workspace: Option<u32>,
@@ -108,7 +107,6 @@ impl<K: PartialEq> ToplevelTracker<K> {
             StagedToplevel {
                 id,
                 app_id: String::new(),
-                title: String::new(),
                 activated: false,
                 minimized: false,
                 workspace: None,
@@ -116,12 +114,6 @@ impl<K: PartialEq> ToplevelTracker<K> {
             },
         ));
         id
-    }
-
-    pub fn set_title(&mut self, key: &K, title: String) {
-        if let Some(entry) = self.find_mut(key) {
-            entry.title = title;
-        }
     }
 
     pub fn set_app_id(&mut self, key: &K, app_id: String) {
@@ -206,7 +198,6 @@ impl<K: PartialEq> ToplevelTracker<K> {
             .map(|entry| ToplevelInfo {
                 id: entry.id,
                 app_id: entry.app_id.clone(),
-                title: entry.title.clone(),
                 activated: entry.activated,
                 minimized: entry.minimized,
                 workspace: entry.workspace,
@@ -286,9 +277,6 @@ impl ToplevelsState {
     ) {
         let key = proxy.id();
         match event {
-            zwlr_foreign_toplevel_handle_v1::Event::Title { title } => {
-                self.tracker.set_title(&key, title);
-            }
             zwlr_foreign_toplevel_handle_v1::Event::AppId { app_id } => {
                 self.tracker.set_app_id(&key, app_id);
             }
@@ -417,7 +405,6 @@ mod tests {
 
         let id1 = tracker.add_handle(100);
         tracker.set_app_id(&100, "foot".into());
-        tracker.set_title(&100, "terminal".into());
         tracker.set_state(&100, true, false);
         assert!(published.is_empty());
 
@@ -427,7 +414,6 @@ mod tests {
             vec![ToplevelInfo {
                 id: id1,
                 app_id: "foot".into(),
-                title: "terminal".into(),
                 activated: true,
                 minimized: false,
                 workspace: None,
@@ -440,7 +426,6 @@ mod tests {
         // Second handle is hidden until its own Done arrives, even when handle 100 receives Done.
         let id2 = tracker.add_handle(200);
         tracker.set_app_id(&200, "firefox".into());
-        tracker.set_title(&200, "Browser".into());
         assert!(!tracker.mark_done(&100, None, &mut published));
         assert_eq!(published.len(), 1);
 
@@ -450,11 +435,11 @@ mod tests {
             vec![id1, id2]
         );
 
-        // Staged title edit does not mutate published snapshot before Done.
-        tracker.set_title(&100, "vim".into());
-        assert_eq!(published[0].title, "terminal");
+        // A staged change does not show up in the published list before Done.
+        tracker.set_app_id(&100, "footclient".into());
+        assert_eq!(published[0].app_id, "foot");
         assert!(tracker.mark_done(&100, None, &mut published));
-        assert_eq!(published[0].title, "vim");
+        assert_eq!(published[0].app_id, "footclient");
 
         // Closing handle 100 removes it and reports change.
         assert_eq!(
@@ -494,8 +479,8 @@ mod tests {
         tracker.mark_done(&200, Some(1), &mut published);
         assert_eq!(workspace_of(&published, new), Some(1));
 
-        // Later updates, such as a new title, do not move a window.
-        tracker.set_title(&200, "renamed".into());
+        // Later updates, such as being minimized, do not move a window.
+        tracker.set_state(&200, false, true);
         assert!(tracker.mark_done(&200, Some(2), &mut published));
         assert_eq!(workspace_of(&published, new), Some(1));
         assert!(!tracker.mark_done(&100, Some(2), &mut published));

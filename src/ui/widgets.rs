@@ -1,7 +1,8 @@
 use tiny_skia::{Color, Pixmap, PixmapMut, PixmapPaint, Transform};
 
+use crate::render::text::TextRenderer;
 use crate::render::{fill_circle, fill_rounded_rect, stroke_rounded_rect};
-use crate::state::Rect;
+use crate::state::{Rect, clamp_unit};
 use crate::theme::{RgbaColor, Theme};
 
 /// Maximum logical height (px) for any popover surface before internal scrolling takes over.
@@ -20,7 +21,10 @@ pub const SLIDER_HEIGHT: f32 = 20.0;
 pub const ROW_RADIUS: f32 = 7.0;
 /// Corner radius (logical px) for Control Center quick-action grid tiles.
 pub const TILE_RADIUS: f32 = 8.0;
+/// Height (logical px) of the box drawn by [`draw_error_banner`].
+pub const ERROR_BANNER_HEIGHT: f32 = 28.0;
 
+const ERROR_BANNER_PAD_X: f32 = 8.0;
 const SLIDER_TRACK_HEIGHT: f32 = 6.0;
 const SLIDER_HANDLE_RADIUS: f32 = 7.0;
 const SCROLLBAR_WIDTH: f32 = 3.0;
@@ -41,18 +45,31 @@ pub fn draw_popover_frame(
     }
     let bounds = Rect::new(0.0, 0.0, width as f32, height as f32);
     let colors = &theme.colors;
-    fill_rounded_rect(pixmap, bounds, POPUP_RADIUS, colors.bg_color(), scale);
-    stroke_rounded_rect(
-        pixmap,
-        bounds,
-        POPUP_RADIUS,
-        1.0,
-        colors.border_color(),
-        scale,
-    );
+    fill_rounded_rect(pixmap, bounds, POPUP_RADIUS, colors.bg, scale);
+    stroke_rounded_rect(pixmap, bounds, POPUP_RADIUS, 1.0, colors.border, scale);
 }
 
-/// Draws a crisp `1px` logical horizontal divider in `colors.border_color()`.
+/// Draws a red box that says on one line why the last action did not work.
+pub fn draw_error_banner(
+    pixmap: &mut PixmapMut<'_>,
+    text: &mut TextRenderer,
+    rect: Rect,
+    message: &str,
+    theme: &Theme,
+    scale: f32,
+) {
+    let red = theme.colors.red;
+    fill_rounded_rect(pixmap, rect, ROW_RADIUS, red.with_alpha(0.14), scale);
+    stroke_rounded_rect(pixmap, rect, ROW_RADIUS, 1.0, red.with_alpha(0.45), scale);
+
+    let family = &theme.font.family;
+    let size = theme.font.size - 1.5;
+    let max_width = (rect.width - ERROR_BANNER_PAD_X * 2.0).max(0.0);
+    let line = text.fit_line(message, max_width, family, size, false, scale);
+    text.draw_text_centered(pixmap, &line, rect, family, size, false, red, scale);
+}
+
+/// Draws a crisp `1px` logical horizontal divider in `colors.border`.
 pub fn draw_divider(
     pixmap: &mut PixmapMut<'_>,
     x: f32,
@@ -72,7 +89,7 @@ pub fn draw_divider(
     crate::render::fill_rect(
         pixmap,
         Rect::new(x, y, width, 1.0),
-        theme.colors.border_color(),
+        theme.colors.border,
         scale,
     );
 }
@@ -94,21 +111,21 @@ pub fn draw_toggle_pill(
 
     let track_color = if enabled {
         if hovered {
-            blend_rgb(colors.accent_color(), colors.fg_color(), 0.14)
+            blend_rgb(colors.accent, colors.fg, 0.14)
         } else {
-            colors.accent_color()
+            colors.accent
         }
     } else if hovered {
-        blend_rgb(colors.hover_color(), colors.fg_color(), 0.12)
+        blend_rgb(colors.hover, colors.fg, 0.12)
     } else {
-        colors.border_color()
+        colors.border
     };
 
     fill_rounded_rect(pixmap, rect, radius, track_color, scale);
     if !enabled {
         let outline = blend_rgb(
-            colors.border_color(),
-            colors.muted_color(),
+            colors.border,
+            colors.muted,
             if hovered { 0.45 } else { 0.25 },
         );
         stroke_rounded_rect(pixmap, rect, radius, 1.0, outline, scale);
@@ -127,7 +144,7 @@ pub fn draw_toggle_pill(
         rect.x + pad + knob_r
     };
     let knob_cy = rect.y + rect.height * 0.5;
-    fill_circle(pixmap, knob_cx, knob_cy, knob_r, colors.fg_color(), scale);
+    fill_circle(pixmap, knob_cx, knob_cy, knob_r, colors.fg, scale);
 }
 
 /// Draws a centered horizontal `6px` rounded slider track with coral fill and `14px` handle.
@@ -153,24 +170,12 @@ pub fn draw_slider(
     let track_y = rect.y + (rect.height - track_h) * 0.5;
     let track_radius = track_h * 0.5;
     let track_rect = Rect::new(rect.x, track_y, rect.width, track_h);
-    fill_rounded_rect(
-        pixmap,
-        track_rect,
-        track_radius,
-        colors.border_color(),
-        scale,
-    );
+    fill_rounded_rect(pixmap, track_rect, track_radius, colors.border, scale);
 
     let fill_w = rect.width * clamped;
     if fill_w > 0.0 {
         let fill_rect = Rect::new(rect.x, track_y, fill_w, track_h);
-        fill_rounded_rect(
-            pixmap,
-            fill_rect,
-            track_radius,
-            colors.accent_color(),
-            scale,
-        );
+        fill_rounded_rect(pixmap, fill_rect, track_radius, colors.accent, scale);
     }
 
     let handle_cx = rect.x + fill_w;
@@ -181,7 +186,7 @@ pub fn draw_slider(
             handle_cx,
             handle_cy,
             SLIDER_HANDLE_RADIUS + 4.0,
-            colors.accent_color().with_alpha(0.26),
+            colors.accent.with_alpha(0.26),
             scale,
         );
         fill_circle(
@@ -189,7 +194,7 @@ pub fn draw_slider(
             handle_cx,
             handle_cy,
             SLIDER_HANDLE_RADIUS + 1.5,
-            colors.accent_color(),
+            colors.accent,
             scale,
         );
     }
@@ -198,7 +203,7 @@ pub fn draw_slider(
         handle_cx,
         handle_cy,
         SLIDER_HANDLE_RADIUS,
-        colors.fg_color(),
+        colors.fg,
         scale,
     );
 }
@@ -210,12 +215,7 @@ pub fn slider_value_at_x(rect: Rect, x: f32) -> f32 {
     if !rect.x.is_finite() || !rect.width.is_finite() || !x.is_finite() || rect.width <= 0.0 {
         return 0.0;
     }
-    let normalized = (x - rect.x) / rect.width;
-    if normalized.is_nan() {
-        0.0
-    } else {
-        normalized.clamp(0.0, 1.0)
-    }
+    clamp_unit((x - rect.x) / rect.width)
 }
 
 /// Draws a rounded selectable list row (`ROW_RADIUS`) with hover fill and active coral accent.
@@ -232,7 +232,7 @@ pub fn draw_list_row(
     }
     let colors = &theme.colors;
     if hovered {
-        fill_rounded_rect(pixmap, rect, ROW_RADIUS, colors.hover_color(), scale);
+        fill_rounded_rect(pixmap, rect, ROW_RADIUS, colors.hover, scale);
     }
     if active {
         let tint_alpha = if hovered { 0.20 } else { 0.14 };
@@ -240,7 +240,7 @@ pub fn draw_list_row(
             pixmap,
             rect,
             ROW_RADIUS,
-            colors.accent_color().with_alpha(tint_alpha),
+            colors.accent.with_alpha(tint_alpha),
             scale,
         );
         let bar_w = 3.0_f32.min(rect.width);
@@ -251,7 +251,7 @@ pub fn draw_list_row(
             pixmap,
             Rect::new(bar_x, bar_y, bar_w, bar_h),
             bar_w * 0.5,
-            colors.accent_color(),
+            colors.accent,
             scale,
         );
     }
@@ -273,26 +273,26 @@ pub fn draw_action_tile(
     match bg_override {
         Some(base) => {
             let fill = if hovered {
-                blend_rgb(base, colors.fg_color(), 0.14)
+                blend_rgb(base, colors.fg, 0.14)
             } else {
                 base
             };
             fill_rounded_rect(pixmap, rect, TILE_RADIUS, fill, scale);
             if hovered {
-                let border = blend_rgb(base, colors.fg_color(), 0.25);
+                let border = blend_rgb(base, colors.fg, 0.25);
                 stroke_rounded_rect(pixmap, rect, TILE_RADIUS, 1.0, border, scale);
             }
         }
         None => {
             let fill = if hovered {
-                colors.hover_color()
+                colors.hover
             } else {
-                blend_rgb(colors.bg_color(), colors.hover_color(), 0.65)
+                blend_rgb(colors.bg, colors.hover, 0.65)
             };
             let border = if hovered {
-                blend_rgb(colors.border_color(), colors.muted_color(), 0.35)
+                blend_rgb(colors.border, colors.muted, 0.35)
             } else {
-                colors.border_color()
+                colors.border
             };
             fill_rounded_rect(pixmap, rect, TILE_RADIUS, fill, scale);
             stroke_rounded_rect(pixmap, rect, TILE_RADIUS, 1.0, border, scale);
@@ -399,7 +399,7 @@ impl ScrollState {
             pixmap,
             Rect::new(thumb_x, thumb_y, bar_w, thumb_h),
             bar_w * 0.5,
-            theme.colors.muted_color().with_alpha(0.45),
+            theme.colors.muted.with_alpha(0.45),
             scale,
         );
     }
@@ -475,8 +475,7 @@ fn sanitize_non_negative(value: f32) -> f32 {
 }
 
 /// Linearly blends the RGB channels of `base` toward `overlay` by `t`, preserving `base.a`.
-#[inline]
-fn blend_rgb(base: RgbaColor, overlay: RgbaColor, t: f32) -> RgbaColor {
+pub fn blend_rgb(base: RgbaColor, overlay: RgbaColor, t: f32) -> RgbaColor {
     let t = t.clamp(0.0, 1.0);
     let inv = 1.0 - t;
     let mix = |a: u8, b: u8| -> u8 { (f32::from(a) * inv + f32::from(b) * t).round() as u8 };
@@ -565,7 +564,7 @@ mod tests {
     fn render_scrolled_viewport_clips_content_strictly_to_viewport() {
         let theme = Theme::default();
         let sentinel = RgbaColor::rgb(0x10, 0x20, 0x30);
-        let fill = theme.colors.accent_color();
+        let fill = theme.colors.accent;
         let mut pixmap = Pixmap::new(100, 80).unwrap();
         pixmap.fill(sentinel.to_tiny_skia());
 
@@ -706,7 +705,7 @@ mod tests {
         draw_action_tile(
             &mut pm,
             Rect::new(220.0, 84.0, 64.0, 32.0),
-            Some(theme.colors.amber_color()),
+            Some(theme.colors.amber),
             false,
             &theme,
             1.0,
@@ -714,7 +713,7 @@ mod tests {
         draw_action_tile(
             &mut pm,
             Rect::new(220.0, 120.0, 64.0, 32.0),
-            Some(theme.colors.red_color()),
+            Some(theme.colors.red),
             true,
             &theme,
             1.0,

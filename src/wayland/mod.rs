@@ -359,6 +359,7 @@ impl WaylandState {
             drop(active);
         }
         self.app.active_popup = None;
+        self.app.popup_error = None;
         self.app.armed_confirm = None;
         self.app.popup_dirty = false;
     }
@@ -550,9 +551,13 @@ impl WaylandState {
         let outcome = match *kind {
             PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
                 popup.last_pointer = (x, y);
+                popup.pointer_over = true;
                 popup.view.on_pointer_move(x, y, &self.app)
             }
-            PointerEventKind::Leave { .. } => popup.view.on_pointer_leave(),
+            PointerEventKind::Leave { .. } => {
+                popup.pointer_over = false;
+                popup.view.on_pointer_leave()
+            }
             PointerEventKind::Press { button, .. } => {
                 popup.view.on_pointer_down(x, y, button, &self.app)
             }

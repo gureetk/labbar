@@ -106,6 +106,8 @@ pub struct ActivePopup {
     pub position: (i32, i32),
     /// Last pointer position seen by `view`, in popup coordinates.
     pub last_pointer: (f32, f32),
+    /// Whether the pointer is over the popover right now.
+    pub pointer_over: bool,
 }
 
 impl ActivePopup {
@@ -175,6 +177,7 @@ impl ActivePopup {
             frame_pending: false,
             position: (0, 0),
             last_pointer: (0.0, 0.0),
+            pointer_over: false,
         })
     }
 
@@ -264,6 +267,11 @@ impl ActivePopup {
             return;
         };
         pixmap.fill(Color::TRANSPARENT);
+        if self.pointer_over && !self.view.is_dragging() {
+            // Something else may be under the pointer now, such as the next row of a list.
+            let (x, y) = self.last_pointer;
+            self.view.on_pointer_move(x, y, state);
+        }
         self.view.render(&mut pixmap.as_mut(), text, state, scale);
 
         let stride = (phys_w * 4) as i32;

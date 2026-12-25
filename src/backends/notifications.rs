@@ -1,15 +1,17 @@
-//! Recent notifications, read from `mako` over the session bus.
+//! Desktop notifications: lists the recent ones from `mako`, and sends labbar's own.
 //!
-//! Nothing stays connected: the list is only read when the calendar popover opens.
+//! Nothing stays connected to the session bus in between.
 
 use std::collections::HashMap;
 
 use zbus::proxy::{CacheProperties, MethodFlags};
-use zbus::{OwnedVariant, fdo};
+use zbus::{Connection, OwnedVariant, Variant};
 
 use super::BackendError;
+use super::dbus::is_not_running;
 
-const MAKO_SERVICE: &str = "org.freedesktop.Notifications";
+/// Service and interface that every notification daemon has, mako included.
+const NOTIFICATIONS: &str = "org.freedesktop.Notifications";
 const MAKO_PATH: &str = "/fr/emersion/Mako";
 const MAKO_INTERFACE: &str = "fr.emersion.Mako";
 
@@ -37,19 +39,52 @@ type RawNotification = HashMap<String, OwnedVariant>;
 ///
 /// mako's `max-history` setting limits how many there are (5 by default).
 pub async fn recent() -> Result<Vec<Notification>, BackendError> {
-    let conn = zbus::Connection::session().await.map_err(dbus_error)?;
+    let conn = Connection::session().await?;
     let proxy: zbus::Proxy<'_> = zbus::proxy::Builder::new(&conn)
-        .destination(MAKO_SERVICE)
+        .destination(NOTIFICATIONS)
         .path(MAKO_PATH)
         .interface(MAKO_INTERFACE)
         .cache_properties(CacheProperties::No)
         .build()
-        .await
-        .map_err(dbus_error)?;
+        .await?;
 
     let mut raw = list(&proxy, "ListNotifications").await?;
     raw.extend(list(&proxy, "ListHistory").await?);
     Ok(newest_first(&raw))
+}
+
+/// Shows a notification from labbar.
+pub async fn send(summary: &str, body: &str) -> Result<(), BackendError> {
+    let (replaces, icon, expire_timeout) = (0_u32, "", -1_i32);
+    let actions: &[&str] = &[];
+    let hints: HashMap<&str, Variant<'_>> = HashMap::new();
+    Connection::session()
+        .await?
+        .call_method(
+            Some(NOTIFICATIONS),
+            "/org/freedesktop/Notifications",
+            Some(NOTIFICATIONS),
+            "Notify",
+            &(
+                "labbar",
+                replaces,
+                icon,
+                summary,
+                escape_markup(body),
+                actions,
+                hints,
+                expire_timeout,
+            ),
+        )
+        .await?;
+    Ok(())
+}
+
+/// Keeps characters that mean something in a notification body from being read as markup.
+fn escape_markup(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
 
 async fn list(
@@ -63,19 +98,8 @@ async fn list(
     {
         Ok(reply) => Ok(reply.unwrap_or_default()),
         Err(err) if is_not_running(&err) => Ok(Vec::new()),
-        Err(err) => Err(dbus_error(err)),
+        Err(err) => Err(err.into()),
     }
-}
-
-fn is_not_running(err: &zbus::Error) -> bool {
-    matches!(err, zbus::Error::FDO(err) if matches!(
-        **err,
-        fdo::Error::NameHasNoOwner(_) | fdo::Error::ServiceUnknown(_)
-    ))
-}
-
-fn dbus_error(err: zbus::Error) -> BackendError {
-    BackendError::Dbus(err.to_string())
 }
 
 /// mako numbers notifications as they arrive, so the highest id is the newest.
@@ -278,6 +302,7 @@ mod tests {
             ("日本 <u>語</u>", "日本 語"),
         ] {
             assert_eq!(strip_markup(markup), plain, "{markup}");
+            assert_eq!(strip_markup(&escape_markup(markup)), markup);
         }
     }
 

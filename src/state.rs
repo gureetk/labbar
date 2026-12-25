@@ -1,6 +1,4 @@
-use std::time::Duration;
-
-use chrono::{DateTime, Local, NaiveDate, Timelike};
+use chrono::{DateTime, Local, NaiveDate};
 
 use crate::backends::{
     AudioState, BatteryState, BluetoothState, BrightnessState, Notification, WifiState,
@@ -42,7 +40,16 @@ impl Rect {
     }
 }
 
-/// Workspace snapshot populated by `ext_workspace_v1` (Milestone 1).
+/// Limits a volume, brightness or slider position to `0.0..=1.0`.
+pub fn clamp_unit(value: f32) -> f32 {
+    if value.is_nan() {
+        0.0
+    } else {
+        value.clamp(0.0, 1.0)
+    }
+}
+
+/// A workspace as last announced through `ext_workspace_v1`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceInfo {
     pub id: u32,
@@ -53,12 +60,11 @@ pub struct WorkspaceInfo {
     pub coordinates: Vec<u32>,
 }
 
-/// Open window snapshot populated by `zwlr_foreign_toplevel_manager_v1` (Milestone 1).
+/// An open window as last announced through `zwlr_foreign_toplevel_manager_v1`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToplevelInfo {
     pub id: u32,
     pub app_id: String,
-    pub title: String,
     pub activated: bool,
     pub minimized: bool,
     /// Workspace the window was last known to be on. The compositor does not say, so this is
@@ -98,6 +104,15 @@ pub enum ConfirmAction {
     PowerOff,
 }
 
+/// What a slider in a popover sets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Slider {
+    OutputVolume,
+    InputVolume,
+    DisplayBrightness,
+    KeyboardBrightness,
+}
+
 /// Actions emitted by bar widgets or popovers and executed by the main event loop.
 #[derive(Debug, Clone, PartialEq)]
 pub enum UiAction {
@@ -119,7 +134,13 @@ pub enum UiAction {
         anchor_rect: Rect,
         serial: u32,
     },
-    ClosePopup,
+    /// Moves a slider to `value` (`0.0..=1.0`). While it is being dragged, the system only follows
+    /// now and then, and `final_write` marks the value it was dropped at.
+    SetSlider {
+        slider: Slider,
+        value: f32,
+        final_write: bool,
+    },
 
     // Wi-Fi
     WifiSetPowered(bool),
@@ -127,7 +148,6 @@ pub enum UiAction {
     WifiConnect {
         id: String,
         ssid: String,
-        requires_password: bool,
     },
     WifiDisconnect,
 
@@ -140,30 +160,14 @@ pub enum UiAction {
 
     // Audio (wpctl)
     AudioRefresh,
-    AudioSetSinkVolume {
-        volume: f32,
-        final_write: bool,
-    },
     AudioAdjustSinkVolume(f32),
     AudioToggleSinkMute,
-    AudioSetDefaultSink(u32),
-    AudioSetSourceVolume {
-        volume: f32,
-        final_write: bool,
-    },
     AudioToggleSourceMute,
-    AudioSetDefaultSource(u32),
+    /// Makes a sink or source the default one of its kind.
+    AudioSetDefault(u32),
 
     // Brightness & Power
-    SetDisplayBrightness {
-        percent: f32,
-        final_write: bool,
-    },
     AdjustDisplayBrightness(f32),
-    SetKbdBrightness {
-        percent: f32,
-        final_write: bool,
-    },
     ArmConfirm(ConfirmAction),
     DisarmConfirm,
     PowerSuspend,
@@ -194,6 +198,8 @@ pub struct AppState {
     pub display_brightness: Option<BrightnessState>,
     pub kbd_brightness: Option<BrightnessState>,
     pub active_popup: Option<PopupKind>,
+    /// Why the last action in the open popover did not work.
+    pub popup_error: Option<String>,
     pub armed_confirm: Option<ConfirmAction>,
     pub hovered_bar_target: Option<BarHitTarget>,
     pub bar_dirty: bool,
@@ -218,6 +224,7 @@ impl AppState {
             display_brightness: None,
             kbd_brightness: None,
             active_popup: None,
+            popup_error: None,
             armed_confirm: None,
             hovered_bar_target: None,
             bar_dirty: true,
@@ -278,17 +285,6 @@ where
     format!("{day_name} {month_name} {day}  {hour}:{minute} {meridiem}")
 }
 
-/// Exact duration until the start of the next local clock minute (never polls every second).
-///
-/// Adds a small 10 ms cushion past the boundary to prevent early wakeups due to timer slack.
-pub fn duration_until_next_minute<Tz: chrono::TimeZone>(dt: &DateTime<Tz>) -> Duration {
-    let sec = u64::from(dt.second().min(59));
-    let subsec_nanos = u64::from(dt.nanosecond().min(999_999_999));
-    let elapsed_nanos = sec * 1_000_000_000 + subsec_nanos;
-    let remaining_nanos = 60_000_000_000u64.saturating_sub(elapsed_nanos);
-    Duration::from_nanos(remaining_nanos.max(1)) + Duration::from_millis(10)
-}
-
 #[cfg(test)]
 mod tests {
     use chrono::TimeZone;
@@ -340,7 +336,6 @@ mod tests {
         state.toplevels = vec![ToplevelInfo {
             id: 7,
             app_id: "foot".into(),
-            title: String::new(),
             activated: true,
             minimized: false,
             workspace: None,
@@ -354,33 +349,6 @@ mod tests {
         state.workspaces[0].active = false;
         state.toplevels[0].activated = false;
         assert_eq!(state.focused_toplevel(), None);
-    }
-
-    #[test]
-    fn next_minute_delay_wakes_strictly_on_minute_boundary() {
-        let tz = chrono::FixedOffset::east_opt(0).unwrap();
-
-        let exact = tz.with_ymd_and_hms(2026, 12, 20, 12, 0, 0).unwrap();
-        assert_eq!(
-            duration_until_next_minute(&exact),
-            Duration::from_secs(60) + Duration::from_millis(10)
-        );
-
-        let mid = tz.with_ymd_and_hms(2026, 12, 20, 12, 0, 45).unwrap();
-        assert_eq!(
-            duration_until_next_minute(&mid),
-            Duration::from_secs(15) + Duration::from_millis(10)
-        );
-
-        let near_end = tz
-            .with_ymd_and_hms(2026, 12, 20, 12, 0, 59)
-            .unwrap()
-            .with_nanosecond(999_000_000)
-            .unwrap();
-        assert_eq!(
-            duration_until_next_minute(&near_end),
-            Duration::from_millis(11)
-        );
     }
 
     #[test]

@@ -3,7 +3,7 @@ use tiny_skia::PixmapMut;
 
 use crate::backends::AudioNode;
 use crate::render::{fill_rounded_rect, text::TextRenderer};
-use crate::state::{AppState, Rect, UiAction};
+use crate::state::{AppState, Rect, Slider, UiAction, clamp_unit};
 use crate::theme::{ColorPalette, Theme};
 use crate::ui::widgets::{
     self, MAX_POPUP_HEIGHT, POPUP_PADDING, ROW_RADIUS, SLIDER_HEIGHT, ScrollState,
@@ -48,12 +48,6 @@ const ICON_VOLUME_HIGH: &str = "\u{f028}"; // fa-volume-high
 const ICON_MIC_MUTE: &str = "\u{f131}"; // fa-microphone-slash
 const ICON_MIC_ACTIVE: &str = "\u{f130}"; // fa-microphone
 const ICON_CHECK: &str = "\u{f00c}"; // fa-check
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ActiveSlider {
-    Output,
-    Input,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HoverTarget {
@@ -193,10 +187,11 @@ impl AudioLayout {
         }
     }
 
-    fn slider_rect_in_popup(&self, slider: ActiveSlider) -> Rect {
-        let local = match slider {
-            ActiveSlider::Output => self.sink_slider,
-            ActiveSlider::Input => self.source_slider,
+    fn slider_rect_in_popup(&self, slider: Slider) -> Rect {
+        let local = if slider == Slider::InputVolume {
+            self.source_slider
+        } else {
+            self.sink_slider
         };
         Rect::new(
             self.viewport.x + local.x,
@@ -242,7 +237,7 @@ impl AudioLayout {
 /// Native CPU-rendered Audio popover with smooth coral sliders, mute toggles, and device lists.
 pub struct AudioPopup {
     hovered: Option<HoverTarget>,
-    dragging: Option<ActiveSlider>,
+    dragging: Option<Slider>,
     drag_value: f32,
     scroll: ScrollState,
     last_pointer: Option<(f32, f32)>,
@@ -266,7 +261,7 @@ impl AudioPopup {
     }
 
     fn effective_sink_volume(&self, state: &AppState) -> f32 {
-        if self.dragging == Some(ActiveSlider::Output) {
+        if self.dragging == Some(Slider::OutputVolume) {
             clamp_unit(self.drag_value)
         } else {
             clamp_unit(state.audio.sink_volume)
@@ -274,7 +269,7 @@ impl AudioPopup {
     }
 
     fn effective_source_volume(&self, state: &AppState) -> f32 {
-        if self.dragging == Some(ActiveSlider::Input) {
+        if self.dragging == Some(Slider::InputVolume) {
             clamp_unit(self.drag_value)
         } else {
             clamp_unit(state.audio.source_volume)
@@ -307,7 +302,7 @@ impl AudioPopup {
             &font.family,
             font.size + 1.0,
             true,
-            colors.fg_color(),
+            colors.fg,
             scale,
         );
 
@@ -326,7 +321,7 @@ impl AudioPopup {
             &font.family,
             font.size - 1.0,
             false,
-            colors.muted_color(),
+            colors.muted,
             scale,
         );
     }
@@ -390,9 +385,9 @@ impl PopupView for AudioPopup {
 
         let hovered = self.hovered;
         let sink_slider_active =
-            hovered == Some(HoverTarget::SinkSlider) || self.dragging == Some(ActiveSlider::Output);
+            hovered == Some(HoverTarget::SinkSlider) || self.dragging == Some(Slider::OutputVolume);
         let source_slider_active = hovered == Some(HoverTarget::SourceSlider)
-            || self.dragging == Some(ActiveSlider::Input);
+            || self.dragging == Some(Slider::InputVolume);
 
         widgets::render_scrolled_viewport(
             pixmap,
@@ -559,7 +554,7 @@ impl PopupView for AudioPopup {
                 self.drag_value = next_value;
                 return PopupOutcome {
                     dirty: true,
-                    actions: vec![set_volume_action(active, next_value, false)],
+                    actions: vec![volume_action(active, next_value, false)],
                 };
             }
             return PopupOutcome {
@@ -594,26 +589,26 @@ impl PopupView for AudioPopup {
         match layout.hit_test(x, y, self.scroll.offset_y) {
             Some(HoverTarget::SinkSlider) => {
                 let v = widgets::slider_value_at_x(
-                    layout.slider_rect_in_popup(ActiveSlider::Output),
+                    layout.slider_rect_in_popup(Slider::OutputVolume),
                     x,
                 );
-                self.dragging = Some(ActiveSlider::Output);
+                self.dragging = Some(Slider::OutputVolume);
                 self.drag_value = v;
                 self.hovered = Some(HoverTarget::SinkSlider);
                 PopupOutcome {
                     dirty: true,
-                    actions: vec![set_volume_action(ActiveSlider::Output, v, false)],
+                    actions: vec![volume_action(Slider::OutputVolume, v, false)],
                 }
             }
             Some(HoverTarget::SourceSlider) => {
                 let v =
-                    widgets::slider_value_at_x(layout.slider_rect_in_popup(ActiveSlider::Input), x);
-                self.dragging = Some(ActiveSlider::Input);
+                    widgets::slider_value_at_x(layout.slider_rect_in_popup(Slider::InputVolume), x);
+                self.dragging = Some(Slider::InputVolume);
                 self.drag_value = v;
                 self.hovered = Some(HoverTarget::SourceSlider);
                 PopupOutcome {
                     dirty: true,
-                    actions: vec![set_volume_action(ActiveSlider::Input, v, false)],
+                    actions: vec![volume_action(Slider::InputVolume, v, false)],
                 }
             }
             Some(HoverTarget::SinkMute) => PopupOutcome {
@@ -630,7 +625,7 @@ impl PopupView for AudioPopup {
                     .sinks
                     .iter()
                     .find(|n| n.id == node_id && !n.is_default)
-                    .map(|n| vec![UiAction::AudioSetDefaultSink(n.id)])
+                    .map(|n| vec![UiAction::AudioSetDefault(n.id)])
                     .unwrap_or_default();
                 PopupOutcome {
                     dirty: scroll_clamped,
@@ -643,7 +638,7 @@ impl PopupView for AudioPopup {
                     .sources
                     .iter()
                     .find(|n| n.id == node_id && !n.is_default)
-                    .map(|n| vec![UiAction::AudioSetDefaultSource(n.id)])
+                    .map(|n| vec![UiAction::AudioSetDefault(n.id)])
                     .unwrap_or_default();
                 PopupOutcome {
                     dirty: scroll_clamped,
@@ -685,7 +680,7 @@ impl PopupView for AudioPopup {
 
         PopupOutcome {
             dirty: true,
-            actions: vec![set_volume_action(active, final_value, true)],
+            actions: vec![volume_action(active, final_value, true)],
         }
     }
 
@@ -738,30 +733,15 @@ fn shifted(rect: Rect, scroll_y: f32) -> Rect {
 }
 
 #[inline]
-fn clamp_unit(value: f32) -> f32 {
-    if value.is_finite() {
-        value.clamp(0.0, 1.0)
-    } else {
-        0.0
-    }
-}
-
-#[inline]
 fn volume_percent(value: f32) -> u32 {
     (clamp_unit(value) * 100.0).round() as u32
 }
 
-fn set_volume_action(slider: ActiveSlider, volume: f32, final_write: bool) -> UiAction {
-    let volume = clamp_unit(volume);
-    match slider {
-        ActiveSlider::Output => UiAction::AudioSetSinkVolume {
-            volume,
-            final_write,
-        },
-        ActiveSlider::Input => UiAction::AudioSetSourceVolume {
-            volume,
-            final_write,
-        },
+fn volume_action(slider: Slider, volume: f32, final_write: bool) -> UiAction {
+    UiAction::SetSlider {
+        slider,
+        value: volume,
+        final_write,
     }
 }
 
@@ -789,9 +769,9 @@ fn readout_visual(
     colors: &ColorPalette,
 ) -> (String, crate::theme::RgbaColor) {
     if muted {
-        ("Muted".to_owned(), colors.muted_color())
+        ("Muted".to_owned(), colors.muted)
     } else {
-        (format!("{}%", volume_percent(volume)), colors.fg_color())
+        (format!("{}%", volume_percent(volume)), colors.fg)
     }
 }
 
@@ -827,7 +807,7 @@ fn draw_section_header(
         &font.family,
         font.size,
         true,
-        colors.fg_color(),
+        colors.fg,
         scale,
     );
     text.draw_text(
@@ -858,13 +838,9 @@ fn draw_mute_button(
     let colors = &theme.colors;
     let font = &theme.font;
     if hovered {
-        fill_rounded_rect(pixmap, rect, ROW_RADIUS, colors.hover_color(), scale);
+        fill_rounded_rect(pixmap, rect, ROW_RADIUS, colors.hover, scale);
     }
-    let icon_color = if dimmed {
-        colors.muted_color()
-    } else {
-        colors.fg_color()
-    };
+    let icon_color = if dimmed { colors.muted } else { colors.fg };
     text.draw_text_centered(
         pixmap,
         glyph,
@@ -898,7 +874,7 @@ fn draw_empty_row(
         &font.family,
         font.size - 1.0,
         false,
-        colors.muted_color(),
+        colors.muted,
         scale,
     );
 }
@@ -936,7 +912,7 @@ fn draw_node_row(
         &font.family,
         font_size,
         node.is_default,
-        colors.fg_color(),
+        colors.fg,
         scale,
     );
 
@@ -954,7 +930,7 @@ fn draw_node_row(
             &font.icon_family,
             font.size - 1.0,
             true,
-            colors.accent_color(),
+            colors.accent,
             scale,
         );
     }
@@ -1049,7 +1025,7 @@ mod tests {
     fn output_slider_drag_sequence_emits_preview_then_final_write_and_survives_leave() {
         let state = make_state(sample_audio_state());
         let layout = AudioLayout::compute(&state);
-        let slider = layout.slider_rect_in_popup(ActiveSlider::Output);
+        let slider = layout.slider_rect_in_popup(Slider::OutputVolume);
         let y = slider.y + slider.height * 0.5;
         let x_start = slider.x + slider.width * 0.25;
         let x_target = slider.x + slider.width * 0.75;
@@ -1062,11 +1038,12 @@ mod tests {
         assert!(down.dirty);
         assert_eq!(down.actions.len(), 1);
         match &down.actions[0] {
-            UiAction::AudioSetSinkVolume {
-                volume,
+            UiAction::SetSlider {
+                slider: Slider::OutputVolume,
+                value,
                 final_write,
             } => {
-                assert!((*volume - 0.25).abs() < 0.01);
+                assert!((*value - 0.25).abs() < 0.01);
                 assert!(!final_write);
             }
             other => panic!("unexpected down action: {other:?}"),
@@ -1082,11 +1059,12 @@ mod tests {
         assert!(moved.dirty);
         assert_eq!(moved.actions.len(), 1);
         match &moved.actions[0] {
-            UiAction::AudioSetSinkVolume {
-                volume,
+            UiAction::SetSlider {
+                slider: Slider::OutputVolume,
+                value,
                 final_write,
             } => {
-                assert!((*volume - 0.75).abs() < 0.01);
+                assert!((*value - 0.75).abs() < 0.01);
                 assert!(!final_write);
             }
             other => panic!("unexpected move action: {other:?}"),
@@ -1107,11 +1085,12 @@ mod tests {
         assert!(up.dirty);
         assert_eq!(up.actions.len(), 1);
         match &up.actions[0] {
-            UiAction::AudioSetSinkVolume {
-                volume,
+            UiAction::SetSlider {
+                slider: Slider::OutputVolume,
+                value,
                 final_write,
             } => {
-                assert!((*volume - 0.75).abs() < 0.01);
+                assert!((*value - 0.75).abs() < 0.01);
                 assert!(*final_write);
             }
             other => panic!("unexpected up action: {other:?}"),
@@ -1126,7 +1105,7 @@ mod tests {
     fn input_slider_drag_sequence_emits_source_volume_actions() {
         let state = make_state(sample_audio_state());
         let layout = AudioLayout::compute(&state);
-        let slider = layout.slider_rect_in_popup(ActiveSlider::Input);
+        let slider = layout.slider_rect_in_popup(Slider::InputVolume);
         let y = slider.y + slider.height * 0.5;
         let x_start = slider.x + slider.width * 0.20;
         let x_target = slider.x + slider.width * 0.75;
@@ -1137,11 +1116,12 @@ mod tests {
         let down = popup.on_pointer_down(x_start, y, BTN_LEFT, &state);
         assert!(down.dirty);
         match &down.actions[0] {
-            UiAction::AudioSetSourceVolume {
-                volume,
+            UiAction::SetSlider {
+                slider: Slider::InputVolume,
+                value,
                 final_write,
             } => {
-                assert!((*volume - 0.20).abs() < 0.01);
+                assert!((*value - 0.20).abs() < 0.01);
                 assert!(!final_write);
             }
             other => panic!("unexpected down action: {other:?}"),
@@ -1150,11 +1130,12 @@ mod tests {
         let moved = popup.on_pointer_move(x_target, y, &state);
         assert!(moved.dirty);
         match &moved.actions[0] {
-            UiAction::AudioSetSourceVolume {
-                volume,
+            UiAction::SetSlider {
+                slider: Slider::InputVolume,
+                value,
                 final_write,
             } => {
-                assert!((*volume - 0.75).abs() < 0.01);
+                assert!((*value - 0.75).abs() < 0.01);
                 assert!(!final_write);
             }
             other => panic!("unexpected move action: {other:?}"),
@@ -1163,11 +1144,12 @@ mod tests {
         let up = popup.on_pointer_up(x_target, y, BTN_LEFT, &state);
         assert!(up.dirty);
         match &up.actions[0] {
-            UiAction::AudioSetSourceVolume {
-                volume,
+            UiAction::SetSlider {
+                slider: Slider::InputVolume,
+                value,
                 final_write,
             } => {
-                assert!((*volume - 0.75).abs() < 0.01);
+                assert!((*value - 0.75).abs() < 0.01);
                 assert!(*final_write);
             }
             other => panic!("unexpected up action: {other:?}"),
@@ -1214,7 +1196,7 @@ mod tests {
         let (nx, ny) = rect_center_in_popup(&layout, layout.sink_rows[1].0);
         assert_eq!(
             popup.on_pointer_down(nx, ny, BTN_LEFT, &state).actions,
-            vec![UiAction::AudioSetDefaultSink(52)]
+            vec![UiAction::AudioSetDefault(52)]
         );
 
         // Default source (id 61) -> no action.
@@ -1230,7 +1212,7 @@ mod tests {
         let (snx, sny) = rect_center_in_popup(&layout, layout.source_rows[1].0);
         assert_eq!(
             popup.on_pointer_down(snx, sny, BTN_LEFT, &state).actions,
-            vec![UiAction::AudioSetDefaultSource(72)]
+            vec![UiAction::AudioSetDefault(72)]
         );
     }
 

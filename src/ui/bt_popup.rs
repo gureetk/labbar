@@ -19,9 +19,7 @@ const HEADER_CONTROL_GAP: f32 = 8.0;
 
 const BODY_PAD_TOP: f32 = 8.0;
 const BODY_PAD_BOTTOM: f32 = 10.0;
-const ERROR_BANNER_HEIGHT: f32 = 30.0;
 const ERROR_BANNER_GAP: f32 = 8.0;
-const ERROR_BANNER_PAD_X: f32 = 8.0;
 const SECTION_LABEL_HEIGHT: f32 = 22.0;
 const SECTION_GAP: f32 = 10.0;
 const EMPTY_MESSAGE_HEIGHT: f32 = 28.0;
@@ -66,7 +64,8 @@ struct BtLayout {
     items: Vec<BodyItem>,
 }
 
-fn compute_layout(bt: &BluetoothState) -> BtLayout {
+fn compute_layout(state: &AppState) -> BtLayout {
+    let bt = &state.bluetooth;
     let popup_w = POPUP_WIDTH as f32;
     let content_w = popup_w - POPUP_PADDING * 2.0;
 
@@ -86,14 +85,11 @@ fn compute_layout(bt: &BluetoothState) -> BtLayout {
     let mut items = Vec::new();
     let mut y = BODY_PAD_TOP;
 
-    if bt.last_error.is_some() {
-        items.push(BodyItem::ErrorBanner(Rect::new(
-            POPUP_PADDING,
-            y,
-            content_w,
-            ERROR_BANNER_HEIGHT,
-        )));
-        y += ERROR_BANNER_HEIGHT + ERROR_BANNER_GAP;
+    if state.popup_error.is_some() {
+        let height = widgets::ERROR_BANNER_HEIGHT;
+        let rect = Rect::new(POPUP_PADDING, y, content_w, height);
+        items.push(BodyItem::ErrorBanner(rect));
+        y += height + ERROR_BANNER_GAP;
     }
 
     if !bt.available {
@@ -274,7 +270,7 @@ impl BluetoothPopup {
             &font.family,
             title_size,
             true,
-            colors.fg_color(),
+            colors.fg,
             scale,
         );
 
@@ -286,7 +282,7 @@ impl BluetoothPopup {
                 pixmap,
                 layout.scan_rect,
                 ROW_RADIUS,
-                colors.accent_color().with_alpha(bg_alpha),
+                colors.accent.with_alpha(bg_alpha),
                 scale,
             );
             stroke_rounded_rect(
@@ -294,26 +290,20 @@ impl BluetoothPopup {
                 layout.scan_rect,
                 ROW_RADIUS,
                 1.0,
-                colors.accent_color().with_alpha(0.55),
+                colors.accent.with_alpha(0.55),
                 scale,
             );
         } else if scan_hovered {
-            fill_rounded_rect(
-                pixmap,
-                layout.scan_rect,
-                ROW_RADIUS,
-                colors.hover_color(),
-                scale,
-            );
+            fill_rounded_rect(pixmap, layout.scan_rect, ROW_RADIUS, colors.hover, scale);
         }
         let scan_icon_color = if !scan_enabled {
-            colors.muted_color().with_alpha(0.45)
+            colors.muted.with_alpha(0.45)
         } else if bt.discovering {
-            colors.accent_color()
+            colors.accent
         } else if scan_hovered {
-            colors.fg_color()
+            colors.fg
         } else {
-            colors.muted_color()
+            colors.muted
         };
         text.draw_text_centered(
             pixmap,
@@ -363,32 +353,15 @@ impl BluetoothPopup {
         let dot_cx = draw_rect.x + STATUS_DOT_OFFSET_X;
         let dot_cy = draw_rect.y + draw_rect.height * 0.5;
         let dot_color = if dev.connected {
-            colors.green_color()
+            colors.green
         } else {
-            colors.muted_color()
+            colors.muted
         };
         fill_circle(pixmap, dot_cx, dot_cy, STATUS_DOT_RADIUS, dot_color, scale);
 
         let right_edge = draw_rect.x + draw_rect.width - ROW_PAD_X;
         let name_right = if dev.connecting {
-            let label = "Connecting...";
-            let size = font.size - 1.5;
-            let (bw, bh) = text.measure_line(label, &font.family, size, false, scale);
-            let bx = right_edge - bw;
-            let by = draw_rect.y + ((draw_rect.height - bh) * 0.5).max(0.0);
-            text.draw_text(
-                pixmap,
-                label,
-                bx,
-                by,
-                Some(bw.max(0.0)),
-                &font.family,
-                size,
-                false,
-                colors.accent_color(),
-                scale,
-            );
-            bx - NAME_BADGE_GAP
+            draw_progress_label(pixmap, text, "Connecting...", draw_rect, theme, scale)
         } else if let Some(pct) = dev.battery_percent {
             let pct = pct.min(100);
             let label = format!("{pct}%");
@@ -405,15 +378,15 @@ impl BluetoothPopup {
                 pixmap,
                 badge_rect,
                 BADGE_RADIUS,
-                colors.border_color().with_alpha(0.75),
+                colors.border.with_alpha(0.75),
                 scale,
             );
             let badge_fg = if pct <= 10 {
-                colors.red_color()
+                colors.red
             } else if pct <= 20 {
-                colors.amber_color()
+                colors.amber
             } else {
-                colors.muted_color()
+                colors.muted
             };
             text.draw_text_centered(
                 pixmap,
@@ -425,30 +398,18 @@ impl BluetoothPopup {
                 badge_fg,
                 scale,
             );
-            badge_rect.x - NAME_BADGE_GAP
+            badge_rect.x
         } else {
-            right_edge
+            right_edge + NAME_BADGE_GAP
         };
 
-        let name = device_display_name(dev);
         let name_x = dot_cx + STATUS_DOT_RADIUS + STATUS_DOT_GAP;
-        let max_name_w = name_right - name_x;
-        if max_name_w > 0.0 {
-            let (_, nh) = text.measure_line(name, &font.family, font.size, dev.connected, scale);
-            let name_y = draw_rect.y + ((draw_rect.height - nh) * 0.5).max(0.0);
-            text.draw_text(
-                pixmap,
-                name,
-                name_x,
-                name_y,
-                Some(max_name_w),
-                &font.family,
-                font.size,
-                dev.connected,
-                colors.fg_color(),
-                scale,
-            );
-        }
+        let space = Rect {
+            x: name_x,
+            width: name_right - NAME_BADGE_GAP - name_x,
+            ..draw_rect
+        };
+        draw_device_name(pixmap, text, dev, space, dev.connected, theme, scale);
     }
 
     fn draw_discovered_row(
@@ -460,83 +421,114 @@ impl BluetoothPopup {
         theme: &Theme,
         scale: f32,
     ) {
-        let colors = &theme.colors;
-        let font = &theme.font;
-
         widgets::draw_list_row(pixmap, draw_rect, hovered, false, theme, scale);
-
-        let badge_label = "Pair";
-        let badge_size = font.size - 2.0;
-        let (tw, _) = text.measure_line(badge_label, &font.family, badge_size, true, scale);
-        let badge_w = tw + BADGE_PAD_X * 2.0;
-        let badge_rect = Rect::new(
-            draw_rect.x + draw_rect.width - ROW_PAD_X - badge_w,
-            draw_rect.y + (draw_rect.height - BADGE_HEIGHT) * 0.5,
-            badge_w,
-            BADGE_HEIGHT,
-        );
-        let badge_bg_alpha = if hovered { 0.24 } else { 0.14 };
-        fill_rounded_rect(
-            pixmap,
-            badge_rect,
-            BADGE_RADIUS,
-            colors.accent_color().with_alpha(badge_bg_alpha),
-            scale,
-        );
-        if hovered {
-            stroke_rounded_rect(
-                pixmap,
-                badge_rect,
-                BADGE_RADIUS,
-                1.0,
-                colors.accent_color().with_alpha(0.4),
-                scale,
-            );
-        }
-        text.draw_text_centered(
-            pixmap,
-            badge_label,
-            badge_rect,
-            &font.family,
-            badge_size,
-            true,
-            colors.accent_color(),
-            scale,
-        );
-
-        let name = device_display_name(dev);
+        let name_right = if dev.connecting {
+            draw_progress_label(pixmap, text, "Pairing...", draw_rect, theme, scale)
+        } else {
+            draw_pair_badge(pixmap, text, draw_rect, hovered, theme, scale)
+        };
         let name_x = draw_rect.x + ROW_PAD_X;
-        let max_name_w = badge_rect.x - NAME_BADGE_GAP - name_x;
-        if max_name_w > 0.0 {
-            let (_, nh) = text.measure_line(name, &font.family, font.size, false, scale);
-            let name_y = draw_rect.y + ((draw_rect.height - nh) * 0.5).max(0.0);
-            text.draw_text(
-                pixmap,
-                name,
-                name_x,
-                name_y,
-                Some(max_name_w),
-                &font.family,
-                font.size,
-                false,
-                colors.fg_color(),
-                scale,
-            );
-        }
+        let space = Rect {
+            x: name_x,
+            width: name_right - NAME_BADGE_GAP - name_x,
+            ..draw_rect
+        };
+        draw_device_name(pixmap, text, dev, space, false, theme, scale);
     }
+}
+
+/// Says at the end of `row` what is happening with the device. Returns where the text starts.
+fn draw_progress_label(
+    pixmap: &mut PixmapMut<'_>,
+    text: &mut TextRenderer,
+    label: &str,
+    row: Rect,
+    theme: &Theme,
+    scale: f32,
+) -> f32 {
+    let family = &theme.font.family;
+    let size = theme.font.size - 1.5;
+    let (width, _) = text.measure_line(label, family, size, false, scale);
+    let rect = Rect {
+        x: row.x + row.width - ROW_PAD_X - width,
+        width,
+        ..row
+    };
+    let color = theme.colors.accent;
+    text.draw_text_centered(pixmap, label, rect, family, size, false, color, scale);
+    rect.x
+}
+
+/// Draws the "Pair" badge at the end of `row`. Returns where it starts.
+fn draw_pair_badge(
+    pixmap: &mut PixmapMut<'_>,
+    text: &mut TextRenderer,
+    row: Rect,
+    hovered: bool,
+    theme: &Theme,
+    scale: f32,
+) -> f32 {
+    const LABEL: &str = "Pair";
+    let family = &theme.font.family;
+    let size = theme.font.size - 2.0;
+    let accent = theme.colors.accent;
+
+    let width = text.measure_line(LABEL, family, size, true, scale).0 + BADGE_PAD_X * 2.0;
+    let rect = Rect::new(
+        row.x + row.width - ROW_PAD_X - width,
+        row.y + (row.height - BADGE_HEIGHT) * 0.5,
+        width,
+        BADGE_HEIGHT,
+    );
+    let background = accent.with_alpha(if hovered { 0.24 } else { 0.14 });
+    fill_rounded_rect(pixmap, rect, BADGE_RADIUS, background, scale);
+    if hovered {
+        let border = accent.with_alpha(0.4);
+        stroke_rounded_rect(pixmap, rect, BADGE_RADIUS, 1.0, border, scale);
+    }
+    text.draw_text_centered(pixmap, LABEL, rect, family, size, true, accent, scale);
+    rect.x
+}
+
+/// Draws the name of the device, or its address if it has none, at the start of `space`.
+fn draw_device_name(
+    pixmap: &mut PixmapMut<'_>,
+    text: &mut TextRenderer,
+    dev: &BluetoothDevice,
+    space: Rect,
+    bold: bool,
+    theme: &Theme,
+    scale: f32,
+) {
+    if space.width <= 0.0 {
+        return;
+    }
+    let family = &theme.font.family;
+    let size = theme.font.size;
+    let name = if dev.name.is_empty() {
+        &dev.address
+    } else {
+        &dev.name
+    };
+    let line = text.fit_line(name, space.width, family, size, bold, scale);
+    let (_, height) = text.measure_line(&line, family, size, bold, scale);
+    text.draw_text(
+        pixmap,
+        &line,
+        space.x,
+        space.y + ((space.height - height) * 0.5).max(0.0),
+        Some(space.width),
+        family,
+        size,
+        bold,
+        theme.colors.fg,
+        scale,
+    );
 }
 
 impl Default for BluetoothPopup {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-fn device_display_name(dev: &BluetoothDevice) -> &str {
-    if dev.name.is_empty() {
-        &dev.address
-    } else {
-        &dev.name
     }
 }
 
@@ -555,7 +547,7 @@ fn is_visible(rect: Rect, viewport_height: f32) -> bool {
 
 impl PopupView for BluetoothPopup {
     fn desired_size(&self, state: &AppState) -> (u32, u32) {
-        let layout = compute_layout(&state.bluetooth);
+        let layout = compute_layout(state);
         (POPUP_WIDTH, layout.popup_height)
     }
 
@@ -577,7 +569,7 @@ impl PopupView for BluetoothPopup {
         let theme = &state.theme;
         let colors = &theme.colors;
         let font = &theme.font;
-        let layout = compute_layout(bt);
+        let layout = compute_layout(state);
         self.scroll
             .set_heights(layout.content_height, layout.viewport.height);
 
@@ -602,41 +594,10 @@ impl PopupView for BluetoothPopup {
                             if !is_visible(draw_rect, viewport_h) {
                                 continue;
                             }
-                            if let Some(err) = bt.last_error.as_deref() {
-                                fill_rounded_rect(
-                                    sub,
-                                    draw_rect,
-                                    ROW_RADIUS,
-                                    colors.red_color().with_alpha(0.14),
-                                    scale,
+                            if let Some(error) = &state.popup_error {
+                                widgets::draw_error_banner(
+                                    sub, text, draw_rect, error, theme, scale,
                                 );
-                                stroke_rounded_rect(
-                                    sub,
-                                    draw_rect,
-                                    ROW_RADIUS,
-                                    1.0,
-                                    colors.red_color().with_alpha(0.45),
-                                    scale,
-                                );
-                                let size = font.size - 1.5;
-                                let (_, th) =
-                                    text.measure_line(err, &font.family, size, false, scale);
-                                let text_y = draw_rect.y + ((draw_rect.height - th) * 0.5).max(0.0);
-                                let max_w = (draw_rect.width - ERROR_BANNER_PAD_X * 2.0).max(0.0);
-                                if max_w > 0.0 {
-                                    text.draw_text(
-                                        sub,
-                                        err,
-                                        draw_rect.x + ERROR_BANNER_PAD_X,
-                                        text_y,
-                                        Some(max_w),
-                                        &font.family,
-                                        size,
-                                        false,
-                                        colors.red_color(),
-                                        scale,
-                                    );
-                                }
                             }
                         }
                         BodyItem::StatusMessage { rect, text: msg } => {
@@ -656,7 +617,7 @@ impl PopupView for BluetoothPopup {
                                 &font.family,
                                 size,
                                 false,
-                                colors.muted_color(),
+                                colors.muted,
                                 scale,
                             );
                         }
@@ -677,7 +638,7 @@ impl PopupView for BluetoothPopup {
                                 &font.family,
                                 size,
                                 true,
-                                colors.muted_color(),
+                                colors.muted,
                                 scale,
                             );
                         }
@@ -719,7 +680,7 @@ impl PopupView for BluetoothPopup {
 
     fn on_pointer_move(&mut self, x: f32, y: f32, state: &AppState) -> PopupOutcome {
         self.sync_discovery(state);
-        let layout = compute_layout(&state.bluetooth);
+        let layout = compute_layout(state);
         let scroll_dirty = self
             .scroll
             .set_heights(layout.content_height, layout.viewport.height);
@@ -738,7 +699,7 @@ impl PopupView for BluetoothPopup {
             return PopupOutcome::default();
         }
         let bt = &state.bluetooth;
-        let layout = compute_layout(bt);
+        let layout = compute_layout(state);
         let scroll_dirty = self
             .scroll
             .set_heights(layout.content_height, layout.viewport.height);
@@ -764,7 +725,12 @@ impl PopupView for BluetoothPopup {
                     None => Vec::new(),
                 }
             }
-            Some(BtHitTarget::DiscoveredRow(path)) => vec![UiAction::BtPairAndConnect(path)],
+            Some(BtHitTarget::DiscoveredRow(path)) => {
+                match bt.discovered.iter().find(|dev| dev.path == path) {
+                    Some(dev) if !dev.connecting => vec![UiAction::BtPairAndConnect(path)],
+                    _ => Vec::new(),
+                }
+            }
             _ => Vec::new(),
         };
 
@@ -781,7 +747,7 @@ impl PopupView for BluetoothPopup {
 
     fn on_scroll(&mut self, dy: f32, state: &AppState) -> PopupOutcome {
         self.sync_discovery(state);
-        let layout = compute_layout(&state.bluetooth);
+        let layout = compute_layout(state);
         let clamped_changed = self
             .scroll
             .set_heights(layout.content_height, layout.viewport.height);
@@ -803,7 +769,7 @@ impl PopupView for BluetoothPopup {
     fn on_open(&mut self, state: &AppState) -> Vec<UiAction> {
         self.hovered = None;
         self.scroll.offset_y = 0.0;
-        let layout = compute_layout(&state.bluetooth);
+        let layout = compute_layout(state);
         self.scroll
             .set_heights(layout.content_height, layout.viewport.height);
         self.last_seen_discovering = Some(state.bluetooth.discovering);
@@ -843,12 +809,10 @@ mod tests {
             path: path.to_owned(),
             address: "AA:BB:CC:DD:EE:FF".to_owned(),
             name: name.to_owned(),
-            icon: None,
             paired,
             connected,
             connecting,
             battery_percent,
-            rssi: Some(-55),
         }
     }
 
@@ -914,7 +878,7 @@ mod tests {
         // Optimistic start discovery survives pointer motion before backend replies.
         state.bluetooth.discovering = false;
         popup.on_open(&state);
-        let layout = compute_layout(&state.bluetooth);
+        let layout = compute_layout(&state);
         let (sx, sy) = rect_center(layout.scan_rect);
         let outcome = popup.on_pointer_down(sx, sy, BTN_LEFT, &state);
         assert_eq!(outcome.actions, vec![UiAction::BtSetDiscovery(true)]);
@@ -949,7 +913,7 @@ mod tests {
 
         let mut popup = BluetoothPopup::new();
         popup.on_open(&state);
-        let layout = compute_layout(&state.bluetooth);
+        let layout = compute_layout(&state);
 
         let (x, y) = popup_coords(&layout, find_paired_rect(&layout, 0), 0.0);
         assert_eq!(
@@ -989,7 +953,7 @@ mod tests {
     fn clicking_header_controls_emits_discovery_and_power_actions() {
         let mut state = base_state();
         let mut popup = BluetoothPopup::new();
-        let layout = compute_layout(&state.bluetooth);
+        let layout = compute_layout(&state);
         let (sx, sy) = rect_center(layout.scan_rect);
         let (tx, ty) = rect_center(layout.toggle_rect);
 
@@ -1048,7 +1012,7 @@ mod tests {
 
         let mut popup = BluetoothPopup::new();
         popup.on_open(&state);
-        let layout = compute_layout(&state.bluetooth);
+        let layout = compute_layout(&state);
         let row0 = find_paired_rect(&layout, 0);
         let row1 = find_paired_rect(&layout, 1);
 
@@ -1090,7 +1054,7 @@ mod tests {
         // 2. Turned off with error banner
         state.bluetooth.available = true;
         state.bluetooth.powered = false;
-        state.bluetooth.last_error = Some("org.bluez.Error.Failed: Adapter blocked".into());
+        state.popup_error = Some("Blocked by the airplane mode switch".into());
         let (w, h) = popup.desired_size(&state);
         let mut pixmap = Pixmap::new(w, h).unwrap();
         pixmap.fill(Color::TRANSPARENT);
@@ -1131,7 +1095,7 @@ mod tests {
         assert!(popup.scroll.offset_y > 0.0);
 
         // Verify clicking after scroll dispatches the expected shifted discovered row.
-        let layout = compute_layout(&state.bluetooth);
+        let layout = compute_layout(&state);
         let d2 = find_discovered_rect(&layout, 2);
         let (dx, dy) = popup_coords(&layout, d2, popup.scroll.offset_y);
         assert!(layout.viewport.contains(dx, dy));

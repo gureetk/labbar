@@ -34,7 +34,6 @@ pub fn parse_coordinates(bytes: &[u8]) -> Vec<u32> {
 #[derive(Debug, Clone)]
 struct StagedWorkspace {
     id: u32,
-    protocol_id: Option<String>,
     name: String,
     coordinates: Vec<u32>,
     active: bool,
@@ -102,7 +101,6 @@ impl<K: PartialEq> WorkspaceTracker<K> {
             key,
             StagedWorkspace {
                 id,
-                protocol_id: None,
                 name: String::new(),
                 coordinates: Vec::new(),
                 active: false,
@@ -113,19 +111,6 @@ impl<K: PartialEq> WorkspaceTracker<K> {
             },
         ));
         id
-    }
-
-    pub fn set_protocol_id(&mut self, key: &K, protocol_id: String) {
-        if let Some(ws) = self.find_mut(key) {
-            ws.protocol_id = Some(protocol_id);
-        }
-    }
-
-    pub fn protocol_id(&self, key: &K) -> Option<&str> {
-        self.entries
-            .iter()
-            .find(|(k, _)| k == key)
-            .and_then(|(_, ws)| ws.protocol_id.as_deref())
     }
 
     pub fn set_name(&mut self, key: &K, name: String) {
@@ -272,9 +257,6 @@ impl WorkspacesState {
     ) {
         let key = proxy.id();
         match event {
-            ext_workspace_handle_v1::Event::Id { id } => {
-                self.tracker.set_protocol_id(&key, id);
-            }
             ext_workspace_handle_v1::Event::Name { name } => {
                 self.tracker.set_name(&key, name);
             }
@@ -292,7 +274,6 @@ impl WorkspacesState {
                 }
                 proxy.destroy();
             }
-            ext_workspace_handle_v1::Event::Capabilities { .. } => {}
             _ => {}
         }
     }
@@ -317,10 +298,8 @@ mod tests {
         let mut published = Vec::new();
 
         let id1 = tracker.add_handle(10);
-        tracker.set_protocol_id(&10, "ws-alpha".into());
         tracker.set_name(&10, "1".into());
         tracker.set_state(&10, true, false, false);
-        assert_eq!(tracker.protocol_id(&10), Some("ws-alpha"));
         assert!(published.is_empty());
 
         assert!(tracker.commit_done(&mut published));

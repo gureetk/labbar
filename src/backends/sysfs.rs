@@ -9,7 +9,7 @@ use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
 use tokio::sync::mpsc;
 
-use crate::backends::{BackendEvent, BatteryState, BatteryStatus, BrightnessState};
+use super::{BackendEvent, BatteryState, BatteryStatus, BrightnessKind, BrightnessState};
 
 const SYS_CLASS_DIR: &str = "/sys/class";
 const UEVENT_GROUP_KERNEL: u32 = 1;
@@ -34,7 +34,7 @@ pub fn read_kbd_brightness() -> Option<BrightnessState> {
 /// Scans `sys_class/power_supply/*` for the first system battery (skipping HID `scope=Device`
 /// entries) and computes percentage, wattage, and ETA for both x86 (`energy_now`/`power_now`)
 /// and Apple Silicon `macsmc-battery` (`charge_now`/`current_now`/`voltage_now`) layouts.
-pub fn read_battery_from(sys_class: &Path) -> Option<BatteryState> {
+fn read_battery_from(sys_class: &Path) -> Option<BatteryState> {
     let entries = sorted_entries(&sys_class.join("power_supply"));
     for entry in entries {
         if read_trimmed(&entry.join("type")).as_deref() != Some("Battery") {
@@ -50,23 +50,23 @@ pub fn read_battery_from(sys_class: &Path) -> Option<BatteryState> {
 
 /// Scans `sys_class/backlight/*` for the first entry with readable `brightness` and
 /// `max_brightness > 0`.
-pub fn read_display_brightness_from(sys_class: &Path) -> Option<BrightnessState> {
-    let entries = sorted_entries(&sys_class.join("backlight"));
+fn read_display_brightness_from(sys_class: &Path) -> Option<BrightnessState> {
+    let entries = sorted_entries(&sys_class.join(BrightnessKind::Display.subsystem()));
     entries
         .into_iter()
-        .find_map(|entry| read_brightness_device(&entry, "backlight"))
+        .find_map(|entry| read_brightness_device(&entry, BrightnessKind::Display))
 }
 
 /// Scans `sys_class/leds/*` for the first entry whose name contains `"kbd_backlight"` with
 /// readable `brightness` and `max_brightness > 0`.
-pub fn read_kbd_brightness_from(sys_class: &Path) -> Option<BrightnessState> {
-    let entries = sorted_entries(&sys_class.join("leds"));
+fn read_kbd_brightness_from(sys_class: &Path) -> Option<BrightnessState> {
+    let entries = sorted_entries(&sys_class.join(BrightnessKind::Keyboard.subsystem()));
     entries.into_iter().find_map(|entry| {
         let name = entry.file_name()?.to_string_lossy();
         if !name.contains("kbd_backlight") {
             return None;
         }
-        read_brightness_device(&entry, "leds")
+        read_brightness_device(&entry, BrightnessKind::Keyboard)
     })
 }
 
@@ -132,7 +132,12 @@ pub fn spawn_power_uevent_watcher(tx: mpsc::UnboundedSender<BackendEvent>) {
                             return;
                         }
                     }
-                    Err(Errno::INTR) => continue,
+                    Err(Errno::INTR) => {}
+                    Err(Errno::NOBUFS) => {
+                        // Too many events at once, as when docking. Some were lost, and any of
+                        // them could have been about the battery.
+                        let _ = tx.send(BackendEvent::BatteryUpdated(read_battery()));
+                    }
                     Err(err) if std::io::Error::from(err).kind() == ErrorKind::WouldBlock => {
                         ready.clear_ready();
                         break;
@@ -221,7 +226,7 @@ fn parse_battery_status(raw: &str) -> BatteryStatus {
     }
 }
 
-fn read_brightness_device(entry: &Path, subsystem: &str) -> Option<BrightnessState> {
+fn read_brightness_device(entry: &Path, kind: BrightnessKind) -> Option<BrightnessState> {
     let max = read_u32(&entry.join("max_brightness"))?;
     if max == 0 {
         return None;
@@ -229,7 +234,7 @@ fn read_brightness_device(entry: &Path, subsystem: &str) -> Option<BrightnessSta
     let current = read_u32(&entry.join("brightness"))?;
     let device = entry.file_name()?.to_string_lossy().into_owned();
     Some(BrightnessState {
-        subsystem: subsystem.to_owned(),
+        kind,
         device,
         current,
         max,
@@ -429,7 +434,7 @@ mod tests {
         assert_eq!(
             read_display_brightness_from(sys.path()),
             Some(BrightnessState {
-                subsystem: "backlight".to_owned(),
+                kind: BrightnessKind::Display,
                 device: "apple-panel-bl".to_owned(),
                 current: 256,
                 max: 512,
@@ -442,7 +447,7 @@ mod tests {
         assert_eq!(
             read_kbd_brightness_from(sys.path()),
             Some(BrightnessState {
-                subsystem: "leds".to_owned(),
+                kind: BrightnessKind::Keyboard,
                 device: "kbd_backlight".to_owned(),
                 current: 128,
                 max: 255,

@@ -7,7 +7,8 @@ description = "Lightweight strictly CPU-rendered Wayland top bar and control cen
 
 [features]
 default = []
-fedora-test = [] # Temporary Phase 1 NetworkManager backend; delete after Alpine migration
+# Wi-Fi through NetworkManager instead of iwd, for testing on Fedora. Temporary: delete after the move to Alpine.
+fedora-test = []
 
 [dependencies]
 # Wayland client (no calloop; EventQueue driven directly by single-threaded tokio AsyncFd)
@@ -35,7 +36,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 thiserror = "2"
 log = "0.4"
 env_logger = { version = "0.11", default-features = false }
-rustix = { version = "1", features = ["net", "fs"] }
+rustix = { version = "1", features = ["net", "time"] }
 
 [profile.release]
 opt-level = "z"

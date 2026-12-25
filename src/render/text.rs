@@ -3,13 +3,16 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use cosmic_text::{
-    Attrs, Buffer, Family, FontSystem, Metrics, Shaping, Style, SwashCache, SwashContent, Weight,
-    Wrap,
+    Attrs, Buffer, Family, FontSystem, Metrics, Shaping, Style, SwashCache, SwashContent,
+    SwashImage, Weight, Wrap,
 };
 use tiny_skia::{PixmapMut, PremultipliedColorU8};
 
 use crate::state::Rect;
 use crate::theme::RgbaColor;
+
+/// Rasterized glyphs to keep, a few times what the bar and the largest popover show together.
+const MAX_CACHED_GLYPHS: usize = 1024;
 
 /// Installed name and upright weights of a named font family.
 ///
@@ -168,116 +171,22 @@ impl TextRenderer {
             .unwrap_or(pixmap.width() as i32)
             .min(pixmap.width() as i32);
 
-        let pm_w = pixmap.width() as i32;
-        let pm_h = pixmap.height() as i32;
-        let pixels = pixmap.pixels_mut();
+        // Glyphs of an earlier scale or of old network names are never asked for again.
+        if self.swash_cache.image_cache.len() > MAX_CACHED_GLYPHS {
+            self.swash_cache.image_cache.clear();
+        }
 
         for run in buffer.layout_runs() {
             for glyph in run.glyphs.iter() {
                 let physical = glyph.physical((0.0, 0.0), 1.0);
-                let Some(image) = self
+                let image = self
                     .swash_cache
-                    .get_image(&mut self.font_system, physical.cache_key)
-                else {
-                    continue;
-                };
-
-                let glyph_x = origin_x + physical.x + image.placement.left;
-                let glyph_y =
-                    origin_y + run.line_y.round() as i32 + physical.y - image.placement.top;
-                let gw = image.placement.width as i32;
-                let gh = image.placement.height as i32;
-
-                match image.content {
-                    SwashContent::Mask => {
-                        for row in 0..gh {
-                            let py = glyph_y + row;
-                            if py < 0 || py >= pm_h {
-                                continue;
-                            }
-                            let row_off = (py * pm_w) as usize;
-                            let img_row = (row * gw) as usize;
-                            for col in 0..gw {
-                                let px = glyph_x + col;
-                                if px < 0 || px >= clip_right {
-                                    continue;
-                                }
-                                let cov = image.data[img_row + col as usize];
-                                if cov == 0 {
-                                    continue;
-                                }
-                                let src_a =
-                                    ((u16::from(cov) * u16::from(color.a) + 127) / 255) as u8;
-                                if src_a == 0 {
-                                    continue;
-                                }
-                                let idx = row_off + px as usize;
-                                pixels[idx] =
-                                    blend_over(pixels[idx], color.r, color.g, color.b, src_a);
-                            }
-                        }
-                    }
-                    SwashContent::Color => {
-                        for row in 0..gh {
-                            let py = glyph_y + row;
-                            if py < 0 || py >= pm_h {
-                                continue;
-                            }
-                            let row_off = (py * pm_w) as usize;
-                            let img_row = (row * gw * 4) as usize;
-                            for col in 0..gw {
-                                let px = glyph_x + col;
-                                if px < 0 || px >= clip_right {
-                                    continue;
-                                }
-                                let off = img_row + (col as usize) * 4;
-                                let r = image.data[off];
-                                let g = image.data[off + 1];
-                                let b = image.data[off + 2];
-                                let a = ((u16::from(image.data[off + 3]) * u16::from(color.a)
-                                    + 127)
-                                    / 255) as u8;
-                                if a == 0 {
-                                    continue;
-                                }
-                                let idx = row_off + px as usize;
-                                pixels[idx] = blend_over(pixels[idx], r, g, b, a);
-                            }
-                        }
-                    }
-                    SwashContent::SubpixelMask => {
-                        // Treat average RGB coverage as grayscale mask for wl_shm transparency safety.
-                        for row in 0..gh {
-                            let py = glyph_y + row;
-                            if py < 0 || py >= pm_h {
-                                continue;
-                            }
-                            let row_off = (py * pm_w) as usize;
-                            let img_row = (row * gw * 3) as usize;
-                            for col in 0..gw {
-                                let px = glyph_x + col;
-                                if px < 0 || px >= clip_right {
-                                    continue;
-                                }
-                                let off = img_row + (col as usize) * 3;
-                                let cov = ((u16::from(image.data[off])
-                                    + u16::from(image.data[off + 1])
-                                    + u16::from(image.data[off + 2]))
-                                    / 3) as u8;
-                                if cov == 0 {
-                                    continue;
-                                }
-                                let src_a =
-                                    ((u16::from(cov) * u16::from(color.a) + 127) / 255) as u8;
-                                if src_a == 0 {
-                                    continue;
-                                }
-                                let idx = row_off + px as usize;
-                                pixels[idx] =
-                                    blend_over(pixels[idx], color.r, color.g, color.b, src_a);
-                            }
-                        }
-                    }
+                    .get_image(&mut self.font_system, physical.cache_key);
+                if let Some(image) = image {
+                    let left = origin_x + physical.x + image.placement.left;
+                    let baseline = origin_y + run.line_y.round() as i32 + physical.y;
+                    let top = baseline - image.placement.top;
+                    draw_glyph(pixmap, image, left, top, clip_right, color);
                 }
             }
         }
@@ -385,6 +294,47 @@ fn closest_weight(installed: &[u16], wanted: u16) -> Option<u16> {
         lighter.or(heavier)
     } else {
         heavier.or(lighter)
+    }
+}
+
+/// Blends a rasterized glyph into the pixmap with its top left corner at `(left, top)`.
+fn draw_glyph(
+    pixmap: &mut PixmapMut<'_>,
+    image: &SwashImage,
+    left: i32,
+    top: i32,
+    clip_right: i32,
+    color: RgbaColor,
+) {
+    let glyph_width = image.placement.width as usize;
+    // `cosmic-text` only asks for grayscale masks, and gets colors for emoji.
+    let bytes_per_pixel = match image.content {
+        SwashContent::Mask => 1,
+        SwashContent::Color => 4,
+        SwashContent::SubpixelMask => return,
+    };
+    let row_bytes = glyph_width * bytes_per_pixel;
+    if row_bytes == 0 {
+        return;
+    }
+
+    let (width, height) = (pixmap.width() as i32, pixmap.height() as i32);
+    let pixels = pixmap.pixels_mut();
+    let rows = (top..).zip(image.data.chunks_exact(row_bytes));
+    for (y, row) in rows.filter(|(y, _)| (0..height).contains(y)) {
+        let columns = (left..).zip(row.chunks_exact(bytes_per_pixel));
+        for (x, source) in columns.filter(|(x, _)| (0..clip_right).contains(x)) {
+            let (r, g, b, coverage) = match *source {
+                [r, g, b, a] => (r, g, b, a),
+                [coverage] => (color.r, color.g, color.b, coverage),
+                _ => continue,
+            };
+            let alpha = ((u16::from(coverage) * u16::from(color.a) + 127) / 255) as u8;
+            if alpha > 0 {
+                let pixel = &mut pixels[(y * width + x) as usize];
+                *pixel = blend_over(*pixel, r, g, b, alpha);
+            }
+        }
     }
 }
 

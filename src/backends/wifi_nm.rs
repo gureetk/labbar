@@ -1,1020 +1,703 @@
-#![cfg(feature = "fedora-test")]
-//! Temporary NetworkManager Wi-Fi backend for Phase 1 Fedora testing.
+//! Wi-Fi through NetworkManager on the system D-Bus, for running labbar on Fedora.
 //!
-//! Entirely gated behind `#[cfg(feature = "fedora-test")]` so Milestone 4 can
-//! delete this file cleanly with zero leftovers in the Alpine (`iwd`) build.
+//! Only built with the `fedora-test` feature. Alpine uses [`wifi_iwd`](super) instead, and this
+//! file can be deleted once labbar no longer runs on Fedora.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use futures_util::StreamExt;
-use tokio::sync::{mpsc, oneshot};
-use tokio::task::AbortHandle;
-use zbus::Connection;
-use zbus::fdo::PropertiesProxy;
-use zbus::proxy::CacheProperties;
-use zbus::{ObjectPath, OwnedObjectPath, OwnedVariant, Variant};
+use tokio::sync::{Notify, mpsc, oneshot};
+use zbus::fdo::ManagedObjects;
+use zbus::{MessageStream, ObjectPath, OwnedObjectPath, OwnedVariant, Variant};
 
-use crate::backends::{
-    BackendError, BackendEvent, BoxFuture, WifiBackend, WifiNetwork, WifiSecurity, WifiState,
+use super::dbus::{
+    NameOwnerChanged, PROPERTIES_IFACE, Properties, PropertiesChanged, Service, SystemBus,
+    error_name, is_not_running, property,
 };
+use super::{BackendError, BackendEvent, WifiNetwork, WifiSecurity, WifiState, sort_networks};
 
 const NM_SERVICE: &str = "org.freedesktop.NetworkManager";
+const NM_ROOT_PATH: &str = "/org/freedesktop";
 const NM_PATH: &str = "/org/freedesktop/NetworkManager";
-const NM_SETTINGS_PATH: &str = "/org/freedesktop/NetworkManager/Settings";
 const NM_IFACE: &str = "org.freedesktop.NetworkManager";
-const NM_DEVICE_IFACE: &str = "org.freedesktop.NetworkManager.Device";
-const NM_WIRELESS_IFACE: &str = "org.freedesktop.NetworkManager.Device.Wireless";
-const NM_AP_PREFIX: &str = "/org/freedesktop/NetworkManager/AccessPoint/";
+const DEVICE_IFACE: &str = "org.freedesktop.NetworkManager.Device";
+const WIRELESS_IFACE: &str = "org.freedesktop.NetworkManager.Device.Wireless";
+const ACCESS_POINT_IFACE: &str = "org.freedesktop.NetworkManager.AccessPoint";
+const SETTINGS_PATH: &str = "/org/freedesktop/NetworkManager/Settings";
+const SETTINGS_IFACE: &str = "org.freedesktop.NetworkManager.Settings";
+const PROFILE_IFACE: &str = "org.freedesktop.NetworkManager.Settings.Connection";
 
-const NM_DEVICE_TYPE_WIFI: u32 = 2;
-const NM_DEVICE_STATE_ACTIVATED: u32 = 100;
+// Values from `nm-dbus-interface.h`.
+const STATE_PREPARE: u32 = 40;
+const STATE_ACTIVATED: u32 = 100;
+const STATE_FAILED: u32 = 120;
+const REASON_IP_CONFIG_UNAVAILABLE: u32 = 5;
+const REASON_NO_SECRETS: u32 = 7;
+const REASON_SUPPLICANT_TIMEOUT: u32 = 11;
+const REASON_DHCP_START_FAILED: u32 = 15;
+const REASON_DHCP_FAILED: u32 = 17;
+const REASON_SSID_NOT_FOUND: u32 = 53;
+const AP_FLAG_PRIVACY: u32 = 0x1;
+const AP_KEY_MGMT_PSK: u32 = 0x100;
+const AP_KEY_MGMT_802_1X: u32 = 0x200;
+const AP_KEY_MGMT_SAE: u32 = 0x400;
+const AP_KEY_MGMT_OWE: u32 = 0x800;
+const AP_KEY_MGMT_EAP_SUITE_B_192: u32 = 0x2000;
 
-const NM_802_11_AP_FLAGS_PRIVACY: u32 = 0x1;
-const NM_802_11_AP_SEC_KEY_MGMT_PSK: u32 = 0x100;
-const NM_802_11_AP_SEC_KEY_MGMT_802_1X: u32 = 0x200;
-const NM_802_11_AP_SEC_KEY_MGMT_SAE: u32 = 0x400;
-const NM_802_11_AP_SEC_KEY_MGMT_OWE: u32 = 0x800;
-const NM_802_11_AP_SEC_KEY_MGMT_OWE_TM: u32 = 0x1000;
-const NM_802_11_AP_SEC_KEY_MGMT_EAP_SUITE_B_192: u32 = 0x2000;
+/// Error when the last scan was only moments ago.
+const SCAN_TOO_SOON: &str = "org.freedesktop.NetworkManager.Device.NotAllowed";
 
-#[zbus::proxy(
-    interface = "org.freedesktop.NetworkManager",
-    default_service = "org.freedesktop.NetworkManager",
-    default_path = "/org/freedesktop/NetworkManager"
-)]
-trait NetworkManager {
-    fn get_devices(&self) -> zbus::Result<Vec<OwnedObjectPath>>;
+/// Longer than NetworkManager's own limits for joining a network and getting an address.
+const ACTIVATION_TIMEOUT: Duration = Duration::from_secs(90);
 
-    #[zbus(property)]
-    fn wireless_enabled(&self) -> zbus::Result<bool>;
+/// Connection profile as NetworkManager's settings: section, then key, then value.
+type Profile<'a> = HashMap<&'static str, HashMap<&'static str, Variant<'a>>>;
 
-    #[zbus(property)]
-    fn set_wireless_enabled(&self, value: bool) -> zbus::Result<()>;
-
-    fn activate_connection(
-        &self,
-        connection: &ObjectPath<'_>,
-        device: &ObjectPath<'_>,
-        specific_object: &ObjectPath<'_>,
-    ) -> zbus::Result<OwnedObjectPath>;
-
-    fn add_and_activate_connection(
-        &self,
-        connection: HashMap<&str, HashMap<&str, Variant<'_>>>,
-        device: &ObjectPath<'_>,
-        specific_object: &ObjectPath<'_>,
-    ) -> zbus::Result<(OwnedObjectPath, OwnedObjectPath)>;
+struct Shared {
+    bus: SystemBus,
+    events: mpsc::UnboundedSender<BackendEvent>,
+    /// The Wi-Fi device labbar controls.
+    device: Mutex<Option<OwnedObjectPath>>,
+    /// Signaled when the state has to be read again. Several signals can share one read.
+    stale: Notify,
 }
 
-#[zbus::proxy(
-    interface = "org.freedesktop.NetworkManager.Device",
-    default_service = "org.freedesktop.NetworkManager"
-)]
-trait NmDevice {
-    #[zbus(property)]
-    fn device_type(&self) -> zbus::Result<u32>;
+#[derive(Clone)]
+pub struct NmWifi(Arc<Shared>);
 
-    #[zbus(property)]
-    fn state(&self) -> zbus::Result<u32>;
-
-    fn disconnect(&self) -> zbus::Result<()>;
-}
-
-#[zbus::proxy(
-    interface = "org.freedesktop.NetworkManager.Device.Wireless",
-    default_service = "org.freedesktop.NetworkManager"
-)]
-trait NmWirelessDevice {
-    #[zbus(property)]
-    fn active_access_point(&self) -> zbus::Result<OwnedObjectPath>;
-
-    #[zbus(property)]
-    fn access_points(&self) -> zbus::Result<Vec<OwnedObjectPath>>;
-
-    fn request_scan(&self, options: HashMap<&str, Variant<'_>>) -> zbus::Result<()>;
-
-    #[zbus(signal)]
-    fn access_point_added(&self, access_point: OwnedObjectPath) -> zbus::Result<()>;
-
-    #[zbus(signal)]
-    fn access_point_removed(&self, access_point: OwnedObjectPath) -> zbus::Result<()>;
-}
-
-#[zbus::proxy(
-    interface = "org.freedesktop.NetworkManager.AccessPoint",
-    default_service = "org.freedesktop.NetworkManager"
-)]
-trait NmAccessPoint {
-    #[zbus(property)]
-    fn ssid(&self) -> zbus::Result<Vec<u8>>;
-
-    #[zbus(property)]
-    fn strength(&self) -> zbus::Result<u8>;
-
-    #[zbus(property)]
-    fn flags(&self) -> zbus::Result<u32>;
-
-    #[zbus(property)]
-    fn wpa_flags(&self) -> zbus::Result<u32>;
-
-    #[zbus(property)]
-    fn rsn_flags(&self) -> zbus::Result<u32>;
-}
-
-#[zbus::proxy(
-    interface = "org.freedesktop.NetworkManager.Settings",
-    default_service = "org.freedesktop.NetworkManager",
-    default_path = "/org/freedesktop/NetworkManager/Settings"
-)]
-trait NmSettings {
-    fn list_connections(&self) -> zbus::Result<Vec<OwnedObjectPath>>;
-}
-
-#[zbus::proxy(
-    interface = "org.freedesktop.NetworkManager.Settings.Connection",
-    default_service = "org.freedesktop.NetworkManager"
-)]
-trait NmSettingsConnection {
-    fn get_settings(&self) -> zbus::Result<HashMap<String, HashMap<String, OwnedVariant>>>;
-}
-
-/// Snapshot of a NetworkManager access point object used by pure aggregation logic.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RawAccessPoint {
-    pub path: String,
-    pub ssid: Vec<u8>,
-    pub strength: u8,
-    pub flags: u32,
-    pub wpa_flags: u32,
-    pub rsn_flags: u32,
-}
-
-/// Lossily decodes an NM `Ssid` byte array into UTF-8, returning `None` for empty or
-/// whitespace-only SSIDs.
-pub fn decode_nm_ssid(raw: &[u8]) -> Option<String> {
-    if raw.is_empty() {
-        return None;
-    }
-    let decoded = String::from_utf8_lossy(raw);
-    if decoded.trim().is_empty() {
-        return None;
-    }
-    Some(decoded.into_owned())
-}
-
-/// Maps NetworkManager `Flags`, `WpaFlags`, and `RsnFlags` bitmasks to `WifiSecurity`.
-pub fn nm_flags_to_security(flags: u32, wpa_flags: u32, rsn_flags: u32) -> WifiSecurity {
-    let sec = wpa_flags | rsn_flags;
-    if (sec & (NM_802_11_AP_SEC_KEY_MGMT_802_1X | NM_802_11_AP_SEC_KEY_MGMT_EAP_SUITE_B_192)) != 0 {
-        return WifiSecurity::Enterprise;
-    }
-    if (sec & (NM_802_11_AP_SEC_KEY_MGMT_PSK | NM_802_11_AP_SEC_KEY_MGMT_SAE)) != 0 {
-        return WifiSecurity::Psk;
-    }
-    if (sec & (NM_802_11_AP_SEC_KEY_MGMT_OWE | NM_802_11_AP_SEC_KEY_MGMT_OWE_TM)) != 0 {
-        return WifiSecurity::Open;
-    }
-    if sec != 0 || (flags & NM_802_11_AP_FLAGS_PRIVACY) != 0 {
-        WifiSecurity::Psk
-    } else {
-        WifiSecurity::Open
-    }
-}
-
-/// Merges multi-BSSID entries sharing an SSID, keeping the strongest `Strength` (`0..=100`),
-/// preserving `connected` and `known`, and sorting connected first then signal descending.
-pub fn deduplicate_access_points(
-    access_points: &[RawAccessPoint],
-    active_ap_path: Option<&str>,
-    known_ssids: &HashSet<String>,
-) -> Vec<WifiNetwork> {
-    let mut by_ssid: HashMap<String, WifiNetwork> = HashMap::new();
-
-    for ap in access_points {
-        let Some(ssid) = decode_nm_ssid(&ap.ssid) else {
-            continue;
-        };
-        let signal = ap.strength.min(100);
-        let security = nm_flags_to_security(ap.flags, ap.wpa_flags, ap.rsn_flags);
-        let connected = active_ap_path
-            .is_some_and(|active| !active.is_empty() && active != "/" && active == ap.path);
-        let known = known_ssids.contains(&ssid);
-
-        by_ssid
-            .entry(ssid.clone())
-            .and_modify(|existing| {
-                if signal > existing.signal {
-                    existing.signal = signal;
-                    existing.security = security;
-                }
-                existing.connected |= connected;
-                existing.known |= known;
-            })
-            .or_insert(WifiNetwork {
-                id: ssid.clone(),
-                ssid,
-                security,
-                signal,
-                connected,
-                known,
-            });
-    }
-
-    let mut networks: Vec<WifiNetwork> = by_ssid.into_values().collect();
-    networks.sort_by(|a, b| {
-        b.connected
-            .cmp(&a.connected)
-            .then_with(|| b.signal.cmp(&a.signal))
-            .then_with(|| a.ssid.cmp(&b.ssid))
-    });
-    networks
-}
-
-/// Event-driven NetworkManager Wi-Fi backend behind `#[cfg(feature = "fedora-test")]`.
-pub struct NmWifiBackend {
-    tx: mpsc::UnboundedSender<BackendEvent>,
-    conn: Option<Connection>,
-    device_path: Option<OwnedObjectPath>,
-    listener: Option<AbortHandle>,
-}
-
-impl Drop for NmWifiBackend {
-    fn drop(&mut self) {
-        if let Some(handle) = self.listener.take() {
-            handle.abort();
-        }
-    }
-}
-
-impl NmWifiBackend {
-    /// Connects to system D-Bus, discovers the first Wi-Fi device (`DeviceType == 2`),
-    /// emits an initial `BackendEvent::WifiUpdated`, and spawns a signal-driven listener.
-    ///
-    /// If NetworkManager or a Wi-Fi device is unavailable, emits
-    /// `WifiState { available: false, .. }` and returns an inert handle.
-    pub async fn new(tx: mpsc::UnboundedSender<BackendEvent>) -> Self {
-        let conn = match Connection::system().await {
-            Ok(conn) => conn,
-            Err(err) => {
-                log::warn!("NetworkManager unavailable (system D-Bus error): {err}");
-                let _ = tx.send(BackendEvent::WifiUpdated(WifiState::default()));
-                return Self::unavailable(tx);
+impl NmWifi {
+    /// Starts watching NetworkManager in the background. It may be started or restarted at any
+    /// time, and the Wi-Fi device may appear later.
+    pub fn spawn(bus: SystemBus, events: mpsc::UnboundedSender<BackendEvent>) -> Self {
+        let wifi = Self(Arc::new(Shared {
+            bus,
+            events,
+            device: Mutex::new(None),
+            stale: Notify::new(),
+        }));
+        let watcher = wifi.clone();
+        tokio::spawn(async move {
+            if let Err(err) = watcher.watch().await {
+                log::warn!("stopped watching NetworkManager: {err}");
+                watcher.publish(WifiState::default());
             }
-        };
-
-        let device_path = match discover_wifi_device(&conn).await {
-            Ok(Some(path)) => path,
-            Ok(None) => {
-                log::info!("NetworkManager has no Wi-Fi device (DeviceType == 2)");
-                let _ = tx.send(BackendEvent::WifiUpdated(WifiState::default()));
-                return Self::unavailable(tx);
-            }
-            Err(err) => {
-                log::warn!("NetworkManager Wi-Fi discovery failed: {err}");
-                let _ = tx.send(BackendEvent::WifiUpdated(WifiState::default()));
-                return Self::unavailable(tx);
-            }
-        };
-
-        match fetch_wifi_state(&conn, &device_path).await {
-            Ok(state) => {
-                let _ = tx.send(BackendEvent::WifiUpdated(state));
-            }
-            Err(err) => {
-                log::warn!("initial NetworkManager Wi-Fi state fetch failed: {err}");
-                let _ = tx.send(BackendEvent::WifiUpdated(WifiState::default()));
-            }
-        }
-
-        let listener_conn = conn.clone();
-        let listener_device = device_path.clone();
-        let listener_tx = tx.clone();
-        let join = tokio::spawn(async move {
-            run_signal_listener(listener_conn, listener_device, listener_tx).await;
         });
+        wifi
+    }
 
-        Self {
-            tx,
-            conn: Some(conn),
-            device_path: Some(device_path),
-            listener: Some(join.abort_handle()),
+    pub async fn set_powered(&self, powered: bool) -> Result<(), BackendError> {
+        self.service()
+            .await?
+            .set_property(NM_PATH, NM_IFACE, "WirelessEnabled", Variant::from(powered))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn scan(&self) -> Result<(), BackendError> {
+        let device = self.require_device()?;
+        let options = HashMap::<&str, Variant>::new();
+        let result: zbus::Result<()> = self
+            .service()
+            .await?
+            .call(&device, WIRELESS_IFACE, "RequestScan", &options)
+            .await;
+        match result {
+            // It has just scanned, so the list is up to date.
+            Err(err) if error_name(&err) == Some(SCAN_TOO_SOON) => Ok(()),
+            result => Ok(result?),
         }
     }
 
-    fn unavailable(tx: mpsc::UnboundedSender<BackendEvent>) -> Self {
-        Self {
-            tx,
-            conn: None,
-            device_path: None,
-            listener: None,
+    /// Connects to a network by its SSID, and waits until that has worked or failed.
+    pub async fn connect(&self, ssid: &str) -> Result<(), BackendError> {
+        let nm = self.service().await?;
+        let device = self.require_device()?;
+        let access_point = access_points(&nm.objects(NM_ROOT_PATH).await?, &device)
+            .into_iter()
+            .filter(|ap| ap.ssid == ssid)
+            .max_by_key(|ap| ap.signal)
+            .ok_or_else(|| BackendError::Failed("The network is out of range".into()))?;
+
+        if let Some(profile) = saved_profiles(nm).await?.get(ssid) {
+            let mut states = nm.signals(DEVICE_IFACE, "StateChanged").await?;
+            let target = (profile, &device, &access_point.path);
+            nm.call::<_, OwnedObjectPath>(NM_PATH, NM_IFACE, "ActivateConnection", &target)
+                .await?;
+            return wait_until_active(&mut states, &device).await;
+        }
+
+        let password = match access_point.security() {
+            WifiSecurity::Open => None,
+            WifiSecurity::Psk => Some(self.ask_password(ssid).await?),
+            WifiSecurity::Enterprise => {
+                return Err(BackendError::Failed("Set it up with nmtui first".into()));
+            }
+        };
+        let profile = new_profile(ssid, access_point.key_mgmt, password.as_deref());
+        let mut states = nm.signals(DEVICE_IFACE, "StateChanged").await?;
+        let target = (profile, &device, &access_point.path);
+        let (profile, _): (OwnedObjectPath, OwnedObjectPath) = nm
+            .call(NM_PATH, NM_IFACE, "AddAndActivateConnection", &target)
+            .await?;
+        let result = wait_until_active(&mut states, &device).await;
+        if result.is_err() {
+            // A saved profile is used without asking, so a wrong password must not stay in one.
+            nm.call::<_, ()>(&profile, PROFILE_IFACE, "Delete", &())
+                .await?;
+        }
+        result
+    }
+
+    pub async fn disconnect(&self) -> Result<(), BackendError> {
+        let device = self.require_device()?;
+        self.service()
+            .await?
+            .call::<_, ()>(&device, DEVICE_IFACE, "Disconnect", &())
+            .await?;
+        Ok(())
+    }
+
+    async fn ask_password(&self, ssid: &str) -> Result<String, BackendError> {
+        let (reply, answer) = oneshot::channel();
+        let _ = self.0.events.send(BackendEvent::PasswordNeeded {
+            ssid: ssid.to_owned(),
+            reply,
+        });
+        answer.await.ok().flatten().ok_or(BackendError::Canceled)
+    }
+
+    async fn service(&self) -> Result<Service<'_>, BackendError> {
+        Ok(Service {
+            conn: self.0.bus.get().await?,
+            name: NM_SERVICE,
+        })
+    }
+
+    fn device(&self) -> MutexGuard<'_, Option<OwnedObjectPath>> {
+        self.0.device.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn require_device(&self) -> Result<OwnedObjectPath, BackendError> {
+        self.device()
+            .clone()
+            .ok_or_else(|| BackendError::Unavailable("No Wi-Fi device found".into()))
+    }
+
+    /// Keeps the state up to date until the bus connection is lost.
+    async fn watch(&self) -> Result<(), BackendError> {
+        let nm = self.service().await?;
+        // Subscribe before the first read, so that no change is missed in between.
+        let mut owners = nm.owner_changes().await?;
+        let mut added = nm.signals(NM_IFACE, "DeviceAdded").await?;
+        let mut removed = nm.signals(NM_IFACE, "DeviceRemoved").await?;
+        let mut changed = nm.signals(PROPERTIES_IFACE, "PropertiesChanged").await?;
+        self.0.stale.notify_one();
+
+        // Reading waits for replies, and signals must not pile up meanwhile, so both run at once.
+        let listen = async {
+            loop {
+                let stale = tokio::select! {
+                    Some(Ok(message)) = owners.next() => {
+                        let runs = message
+                            .body()
+                            .deserialize::<NameOwnerChanged>()
+                            .is_ok_and(|(_, _, owner)| !owner.is_empty());
+                        if !runs {
+                            self.publish(WifiState::default());
+                        }
+                        runs
+                    }
+                    Some(_) = added.next() => true,
+                    Some(_) = removed.next() => true,
+                    Some(Ok(message)) = changed.next() => message
+                        .body()
+                        .deserialize::<PropertiesChanged>()
+                        .is_ok_and(is_relevant_change),
+                    else => return,
+                };
+                if stale {
+                    self.0.stale.notify_one();
+                }
+            }
+        };
+        let read = async {
+            loop {
+                self.0.stale.notified().await;
+                self.publish(self.read_state(nm).await.unwrap_or_else(|err| {
+                    if is_not_running(&err) {
+                        log::debug!("NetworkManager is not running");
+                    } else {
+                        log::warn!("failed to read the Wi-Fi state from NetworkManager: {err}");
+                    }
+                    WifiState::default()
+                }));
+            }
+        };
+        tokio::select! {
+            () = listen => Err(BackendError::Unavailable("system bus connection lost".into())),
+            () = read => Ok(()),
         }
     }
 
-    fn require_ready(&self) -> Result<(&Connection, &OwnedObjectPath), BackendError> {
-        match (&self.conn, &self.device_path) {
-            (Some(conn), Some(device_path)) => Ok((conn, device_path)),
-            _ => Err(BackendError::Unavailable(
-                "NetworkManager Wi-Fi device unavailable".into(),
-            )),
-        }
+    fn publish(&self, state: WifiState) {
+        let _ = self.0.events.send(BackendEvent::WifiUpdated(state));
     }
 
-    fn emit_error(&self, message: String) {
-        let _ = self.tx.send(BackendEvent::WifiError(message));
-    }
-}
-
-impl WifiBackend for NmWifiBackend {
-    fn set_powered(&self, powered: bool) -> BoxFuture<'_, Result<(), BackendError>> {
-        Box::pin(async move {
-            let (conn, _) = self.require_ready()?;
-            let nm = NetworkManagerProxy::builder(conn)
-                .cache_properties(CacheProperties::No)
-                .build()
-                .await
-                .map_err(dbus_err)?;
-            nm.set_wireless_enabled(powered).await.map_err(|err| {
-                let msg = err.to_string();
-                self.emit_error(msg.clone());
-                BackendError::Dbus(msg)
-            })
-        })
-    }
-
-    fn scan(&self) -> BoxFuture<'_, Result<(), BackendError>> {
-        Box::pin(async move {
-            let (conn, device_path) = self.require_ready()?;
-            let wireless = NmWirelessDeviceProxy::builder(conn)
-                .path(device_path.as_ref())
-                .cache_properties(CacheProperties::No)
-                .build()
-                .await
-                .map_err(dbus_err)?;
-            wireless.request_scan(HashMap::new()).await.map_err(|err| {
-                let msg = err.to_string();
-                self.emit_error(msg.clone());
-                BackendError::Dbus(msg)
-            })
-        })
-    }
-
-    fn connect(&self, network_id: &str) -> BoxFuture<'_, Result<(), BackendError>> {
-        let network_id = network_id.to_owned();
-        Box::pin(async move {
-            let (conn, device_path) = self.require_ready()?;
-            let nm = NetworkManagerProxy::builder(conn)
-                .cache_properties(CacheProperties::No)
-                .build()
-                .await
-                .map_err(dbus_err)?;
-
-            let target = resolve_connect_target(conn, device_path, &network_id).await?;
-            let saved_profiles = list_saved_wifi_profiles(conn).await.unwrap_or_default();
-
-            let specific_obj = ObjectPath::try_from(target.ap_path.as_str()).map_err(dbus_err)?;
-
-            if let Some(conn_path) = saved_profiles.get(&target.ssid) {
-                nm.activate_connection(conn_path, device_path, &specific_obj)
-                    .await
-                    .map_err(|err| {
-                        let msg = err.to_string();
-                        self.emit_error(msg.clone());
-                        BackendError::Dbus(msg)
-                    })?;
-                return Ok(());
-            }
-
-            if target.security == WifiSecurity::Open {
-                let settings = build_open_connection_settings(&target.ssid);
-                nm.add_and_activate_connection(settings, device_path, &specific_obj)
-                    .await
-                    .map_err(|err| {
-                        let msg = err.to_string();
-                        self.emit_error(msg.clone());
-                        BackendError::Dbus(msg)
-                    })?;
-                return Ok(());
-            }
-
-            let (reply_tx, reply_rx) = oneshot::channel();
-            if self
-                .tx
-                .send(BackendEvent::RequestFuzzelPassword {
-                    ssid: target.ssid.clone(),
-                    reply: reply_tx,
-                })
-                .is_err()
-            {
-                return Err(BackendError::Canceled);
-            }
-
-            let passphrase = match reply_rx.await {
-                Ok(Some(pw)) if !pw.is_empty() => pw,
-                _ => return Err(BackendError::Canceled),
-            };
-
-            let settings = build_psk_connection_settings(&target.ssid, &passphrase);
-            nm.add_and_activate_connection(settings, device_path, &specific_obj)
-                .await
-                .map_err(|err| {
-                    let msg = err.to_string();
-                    self.emit_error(msg.clone());
-                    BackendError::Dbus(msg)
-                })?;
-            Ok(())
-        })
-    }
-
-    fn disconnect(&self) -> BoxFuture<'_, Result<(), BackendError>> {
-        Box::pin(async move {
-            let (conn, device_path) = self.require_ready()?;
-            let device = NmDeviceProxy::builder(conn)
-                .path(device_path.as_ref())
-                .cache_properties(CacheProperties::No)
-                .build()
-                .await
-                .map_err(dbus_err)?;
-            device.disconnect().await.map_err(|err| {
-                let msg = err.to_string();
-                self.emit_error(msg.clone());
-                BackendError::Dbus(msg)
-            })
-        })
-    }
-
-    fn refresh(&self) -> BoxFuture<'_, Result<(), BackendError>> {
-        Box::pin(async move {
-            let Some((conn, device_path)) = self.conn.as_ref().zip(self.device_path.as_ref())
-            else {
-                let _ = self
-                    .tx
-                    .send(BackendEvent::WifiUpdated(WifiState::default()));
-                return Ok(());
-            };
-            let state = fetch_wifi_state(conn, device_path).await?;
-            let _ = self.tx.send(BackendEvent::WifiUpdated(state));
-            Ok(())
-        })
+    async fn read_state(&self, nm: Service<'_>) -> zbus::Result<WifiState> {
+        let objects = nm.objects(NM_ROOT_PATH).await?;
+        let device = objects
+            .iter()
+            .filter(|(_, interfaces)| interfaces.contains_key(WIRELESS_IFACE))
+            .map(|(path, _)| path)
+            .min_by_key(|path| path.as_str());
+        *self.device() = device.cloned();
+        let Some(device) = device else {
+            return Ok(WifiState::default());
+        };
+        let known = saved_profiles(nm).await?.into_keys().collect();
+        Ok(build_state(&objects, device, &known))
     }
 }
 
-struct ConnectTarget {
-    ssid: String,
-    ap_path: String,
-    security: WifiSecurity,
+fn is_relevant_change((interface, changed, invalidated): PropertiesChanged) -> bool {
+    let relevant: &[&str] = match interface.as_str() {
+        NM_IFACE => &["WirelessEnabled"],
+        DEVICE_IFACE => &["State"],
+        WIRELESS_IFACE => &["ActiveAccessPoint", "AccessPoints"],
+        SETTINGS_IFACE => &["Connections"],
+        _ => &[],
+    };
+    changed
+        .keys()
+        .chain(&invalidated)
+        .any(|name| relevant.contains(&name.as_str()))
 }
 
-async fn discover_wifi_device(conn: &Connection) -> Result<Option<OwnedObjectPath>, BackendError> {
-    let nm = NetworkManagerProxy::builder(conn)
-        .cache_properties(CacheProperties::No)
-        .build()
-        .await
-        .map_err(dbus_err)?;
-    let devices = nm.get_devices().await.map_err(dbus_err)?;
-
-    for path in devices {
-        let dev = match NmDeviceProxy::builder(conn)
-            .path(path.as_ref())
-            .cache_properties(CacheProperties::No)
-            .build()
-            .await
-        {
-            Ok(dev) => dev,
-            Err(err) => {
-                log::debug!("skipping NM device {path}: {err}");
+async fn wait_until_active(states: &mut MessageStream, device: &str) -> Result<(), BackendError> {
+    let mut started = false;
+    let outcome = async {
+        while let Some(message) = states.next().await {
+            let Ok(message) = message else { continue };
+            if message.header().path().is_none_or(|path| path != device) {
                 continue;
             }
-        };
-        if matches!(dev.device_type().await, Ok(NM_DEVICE_TYPE_WIFI)) {
-            return Ok(Some(path));
+            if let Ok((state, _old, reason)) = message.body().deserialize::<(u32, u32, u32)>()
+                && let Some(outcome) = activation_outcome(&mut started, state, reason)
+            {
+                return outcome;
+            }
         }
-    }
-
-    Ok(None)
+        Err(BackendError::Unavailable("NetworkManager is gone".into()))
+    };
+    tokio::time::timeout(ACTIVATION_TIMEOUT, outcome)
+        .await
+        .unwrap_or_else(|_| Err(BackendError::Failed("It took too long".into())))
 }
 
-async fn run_signal_listener(
-    conn: Connection,
-    device_path: OwnedObjectPath,
-    tx: mpsc::UnboundedSender<BackendEvent>,
-) {
-    let nm_props = PropertiesProxy::builder(&conn)
-        .destination(NM_SERVICE)
-        .path(NM_PATH)
-        .build()
-        .await
-        .ok();
-
-    let dev_props = PropertiesProxy::builder(&conn)
-        .destination(NM_SERVICE)
-        .path(device_path.as_ref())
-        .build()
-        .await
-        .ok();
-
-    let wireless = NmWirelessDeviceProxy::builder(&conn)
-        .path(device_path.as_ref())
-        .cache_properties(CacheProperties::No)
-        .build()
-        .await
-        .ok();
-
-    let (Some(nm_props), Some(dev_props), Some(wireless)) = (nm_props, dev_props, wireless) else {
-        log::warn!("failed to construct NetworkManager D-Bus signal proxies");
-        return;
-    };
-
-    let Ok(mut nm_prop_stream) = nm_props.receive_properties_changed().await else {
-        log::warn!("failed to subscribe to NM manager PropertiesChanged");
-        return;
-    };
-    let Ok(mut dev_prop_stream) = dev_props.receive_properties_changed().await else {
-        log::warn!("failed to subscribe to NM wireless device PropertiesChanged");
-        return;
-    };
-    let Ok(mut ap_added_stream) = wireless.receive_access_point_added().await else {
-        log::warn!("failed to subscribe to NM AccessPointAdded");
-        return;
-    };
-    let Ok(mut ap_removed_stream) = wireless.receive_access_point_removed().await else {
-        log::warn!("failed to subscribe to NM AccessPointRemoved");
-        return;
-    };
-
-    loop {
-        if tx.is_closed() {
-            break;
+/// Follows the device through its states after asking for a connection, and returns how it ended.
+///
+/// `started` remembers whether the new connection has begun. Before that, the device reports how
+/// it leaves the previous one.
+fn activation_outcome(
+    started: &mut bool,
+    state: u32,
+    reason: u32,
+) -> Option<Result<(), BackendError>> {
+    match state {
+        STATE_PREPARE..STATE_ACTIVATED => {
+            *started = true;
+            None
         }
-
-        let should_refresh = tokio::select! {
-            msg = nm_prop_stream.next() => {
-                let Some(signal) = msg else { break; };
-                signal.args().is_ok_and(|args| {
-                    args.interface_name() == NM_IFACE
-                        && props_contain(
-                            &args.changed_properties,
-                            &args.invalidated_properties,
-                            "WirelessEnabled",
-                        )
-                })
-            }
-            msg = dev_prop_stream.next() => {
-                let Some(signal) = msg else { break; };
-                signal.args().is_ok_and(|args| {
-                    let iface = args.interface_name();
-                    (iface == NM_WIRELESS_IFACE
-                        && props_contain(
-                            &args.changed_properties,
-                            &args.invalidated_properties,
-                            "ActiveAccessPoint",
-                        ))
-                        || (iface == NM_DEVICE_IFACE
-                            && props_contain(
-                                &args.changed_properties,
-                                &args.invalidated_properties,
-                                "State",
-                            ))
-                })
-            }
-            msg = ap_added_stream.next() => {
-                if msg.is_none() {
-                    break;
+        _ if !*started => None,
+        STATE_ACTIVATED => Some(Ok(())),
+        STATE_FAILED => Some(Err(BackendError::Failed(
+            match reason {
+                REASON_NO_SECRETS..=REASON_SUPPLICANT_TIMEOUT => {
+                    "Wrong password, or no answer from the network"
                 }
-                true
-            }
-            msg = ap_removed_stream.next() => {
-                if msg.is_none() {
-                    break;
+                REASON_IP_CONFIG_UNAVAILABLE | REASON_DHCP_START_FAILED..=REASON_DHCP_FAILED => {
+                    "The network did not assign an address"
                 }
-                true
+                REASON_SSID_NOT_FOUND => "The network is out of range",
+                _ => "NetworkManager could not connect",
             }
-        };
+            .into(),
+        ))),
+        // The user disconnected or picked another network.
+        _ => Some(Err(BackendError::Canceled)),
+    }
+}
 
-        if !should_refresh {
-            continue;
-        }
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AccessPoint {
+    path: OwnedObjectPath,
+    ssid: String,
+    signal: u8,
+    /// NetworkManager's name for how to log in, or `None` for an open network.
+    key_mgmt: Option<&'static str>,
+}
 
-        match fetch_wifi_state(&conn, &device_path).await {
-            Ok(state) => {
-                if tx.send(BackendEvent::WifiUpdated(state)).is_err() {
-                    break;
-                }
-            }
-            Err(err) => {
-                log::debug!("NetworkManager refresh after signal failed: {err}");
-            }
+impl AccessPoint {
+    fn security(&self) -> WifiSecurity {
+        match self.key_mgmt {
+            // "Enhanced Open" encrypts without a password.
+            None | Some("owe") => WifiSecurity::Open,
+            Some("wpa-eap") => WifiSecurity::Enterprise,
+            Some(_) => WifiSecurity::Psk,
         }
     }
 }
 
-fn props_contain(changed: &HashMap<&str, Variant<'_>>, invalidated: &[&str], name: &str) -> bool {
-    changed.contains_key(name) || invalidated.contains(&name)
+/// Lists the access points `device` sees. Hidden ones have no name and are left out.
+fn access_points(objects: &ManagedObjects, device: &OwnedObjectPath) -> Vec<AccessPoint> {
+    let Some(paths) = objects
+        .get(device)
+        .and_then(|interfaces| interfaces.get(WIRELESS_IFACE)?.get("AccessPoints"))
+        .and_then(|paths| Vec::<ObjectPath>::try_from(paths.clone()).ok())
+    else {
+        return Vec::new();
+    };
+    paths
+        .into_iter()
+        .filter_map(|path| {
+            let properties = objects.get(&path)?.get(ACCESS_POINT_IFACE)?;
+            let flags = |name| property::<u32>(properties, name).unwrap_or(0);
+            Some(AccessPoint {
+                path: path.into(),
+                ssid: decode_ssid(properties.get("Ssid")?)?,
+                signal: property::<u8>(properties, "Strength")?.min(100),
+                key_mgmt: key_mgmt(flags("Flags"), flags("WpaFlags") | flags("RsnFlags")),
+            })
+        })
+        .collect()
 }
 
-async fn fetch_wifi_state(
-    conn: &Connection,
-    device_path: &OwnedObjectPath,
-) -> Result<WifiState, BackendError> {
-    let nm = NetworkManagerProxy::builder(conn)
-        .cache_properties(CacheProperties::No)
-        .build()
-        .await
-        .map_err(dbus_err)?;
-    let powered = nm.wireless_enabled().await.map_err(dbus_err)?;
+/// Reads an SSID, which is a byte array. Returns `None` if there is nothing to show.
+fn decode_ssid(ssid: &OwnedVariant) -> Option<String> {
+    let bytes = Vec::<u8>::try_from(ssid.clone()).ok()?;
+    let ssid = String::from_utf8_lossy(&bytes);
+    (!ssid.trim().is_empty()).then(|| ssid.into_owned())
+}
 
-    if !powered {
-        return Ok(WifiState {
-            available: true,
-            powered: false,
-            ..WifiState::default()
-        });
-    }
-
-    let device = NmDeviceProxy::builder(conn)
-        .path(device_path.as_ref())
-        .cache_properties(CacheProperties::No)
-        .build()
-        .await
-        .map_err(dbus_err)?;
-    let wireless = NmWirelessDeviceProxy::builder(conn)
-        .path(device_path.as_ref())
-        .cache_properties(CacheProperties::No)
-        .build()
-        .await
-        .map_err(dbus_err)?;
-
-    let device_state = device.state().await.unwrap_or_default();
-    let active_ap_path = wireless
-        .active_access_point()
-        .await
-        .ok()
-        .map(|p| p.as_str().to_owned())
-        .filter(|p| !p.is_empty() && p != "/");
-
-    let mut ap_paths = wireless.access_points().await.unwrap_or_default();
-    if let Some(ref active) = active_ap_path
-        && !ap_paths.iter().any(|p| p.as_str() == active.as_str())
-        && let Ok(owned) = OwnedObjectPath::try_from(active.as_str())
-    {
-        ap_paths.push(owned);
-    }
-
-    let mut raw_aps = Vec::with_capacity(ap_paths.len());
-    for ap_path in &ap_paths {
-        if let Some(raw) = read_access_point(conn, ap_path).await {
-            raw_aps.push(raw);
-        }
-    }
-
-    let known_ssids: HashSet<String> = list_saved_wifi_profiles(conn)
-        .await
-        .unwrap_or_default()
-        .into_keys()
-        .collect();
-
-    let connected_ap = if device_state == NM_DEVICE_STATE_ACTIVATED {
-        active_ap_path.as_deref()
+fn key_mgmt(flags: u32, security: u32) -> Option<&'static str> {
+    let supports = |method| security & method != 0;
+    if supports(AP_KEY_MGMT_802_1X | AP_KEY_MGMT_EAP_SUITE_B_192) {
+        Some("wpa-eap")
+    } else if supports(AP_KEY_MGMT_PSK) {
+        // This also uses WPA3 where the network offers both.
+        Some("wpa-psk")
+    } else if supports(AP_KEY_MGMT_SAE) {
+        Some("sae")
+    } else if supports(AP_KEY_MGMT_OWE) {
+        Some("owe")
+    } else if flags & AP_FLAG_PRIVACY != 0 {
+        Some("wpa-psk")
     } else {
         None
+    }
+}
+
+fn build_state(
+    objects: &ManagedObjects,
+    device: &OwnedObjectPath,
+    known_ssids: &HashSet<String>,
+) -> WifiState {
+    let get = |path: &str, interface: &str| -> Option<&Properties> {
+        objects
+            .get(&ObjectPath::try_from(path).ok()?)?
+            .get(interface)
     };
-
-    let networks = deduplicate_access_points(&raw_aps, connected_ap, &known_ssids);
-    let (connected_ssid, signal_strength) = networks
-        .iter()
-        .find(|n| n.connected)
-        .map(|n| (Some(n.ssid.clone()), n.signal))
-        .unwrap_or((None, 0));
-
-    Ok(WifiState {
-        available: true,
-        powered: true,
-        scanning: false,
-        connected_ssid,
-        signal_strength,
-        last_error: None,
-        networks,
-    })
-}
-
-async fn read_access_point(conn: &Connection, path: &OwnedObjectPath) -> Option<RawAccessPoint> {
-    let ap = NmAccessPointProxy::builder(conn)
-        .path(path.as_ref())
-        .cache_properties(CacheProperties::No)
-        .build()
-        .await
-        .ok()?;
-    let ssid = ap.ssid().await.ok()?;
-    let strength = ap.strength().await.ok()?;
-    let flags = ap.flags().await.ok()?;
-    let wpa_flags = ap.wpa_flags().await.ok()?;
-    let rsn_flags = ap.rsn_flags().await.ok()?;
-    Some(RawAccessPoint {
-        path: path.as_str().to_owned(),
-        ssid,
-        strength,
-        flags,
-        wpa_flags,
-        rsn_flags,
-    })
-}
-
-async fn resolve_connect_target(
-    conn: &Connection,
-    device_path: &OwnedObjectPath,
-    network_id: &str,
-) -> Result<ConnectTarget, BackendError> {
-    if network_id.starts_with(NM_AP_PREFIX) {
-        let ap_path = OwnedObjectPath::try_from(network_id).map_err(dbus_err)?;
-        let raw = read_access_point(conn, &ap_path)
-            .await
-            .ok_or_else(|| BackendError::Unavailable(format!("access point gone: {network_id}")))?;
-        let ssid = decode_nm_ssid(&raw.ssid)
-            .ok_or_else(|| BackendError::Unavailable("access point has hidden SSID".into()))?;
-        return Ok(ConnectTarget {
-            ssid,
-            ap_path: raw.path,
-            security: nm_flags_to_security(raw.flags, raw.wpa_flags, raw.rsn_flags),
-        });
+    let powered = get(NM_PATH, NM_IFACE)
+        .and_then(|nm| property(nm, "WirelessEnabled"))
+        .unwrap_or(false);
+    if !powered {
+        return WifiState {
+            available: true,
+            ..WifiState::default()
+        };
     }
 
-    let wireless = NmWirelessDeviceProxy::builder(conn)
-        .path(device_path.as_ref())
-        .cache_properties(CacheProperties::No)
-        .build()
-        .await
-        .map_err(dbus_err)?;
+    let is_active = get(device, DEVICE_IFACE).and_then(|device| property(device, "State"))
+        == Some(STATE_ACTIVATED);
+    let active: Option<ObjectPath> = get(device, WIRELESS_IFACE)
+        .and_then(|device| property(device, "ActiveAccessPoint"))
+        .filter(|_| is_active);
 
-    let mut best: Option<(u8, ConnectTarget)> = None;
-    for ap_path in wireless.access_points().await.unwrap_or_default() {
-        let Some(raw) = read_access_point(conn, &ap_path).await else {
-            continue;
-        };
-        if decode_nm_ssid(&raw.ssid).as_deref() != Some(network_id) {
-            continue;
-        }
-        let strength = raw.strength.min(100);
-        if best
+    // One network often has several access points. It is listed once, with its best signal.
+    let mut by_ssid: HashMap<String, WifiNetwork> = HashMap::new();
+    for ap in access_points(objects, device) {
+        let connected = active
             .as_ref()
-            .is_none_or(|(best_sig, _)| strength > *best_sig)
-        {
-            best = Some((
-                strength,
-                ConnectTarget {
-                    ssid: network_id.to_owned(),
-                    ap_path: raw.path,
-                    security: nm_flags_to_security(raw.flags, raw.wpa_flags, raw.rsn_flags),
-                },
-            ));
+            .is_some_and(|active| ap.path.as_str() == active.as_str());
+        let network = WifiNetwork {
+            id: ap.ssid.clone(),
+            security: ap.security(),
+            signal: ap.signal,
+            connected,
+            known: known_ssids.contains(&ap.ssid),
+            ssid: ap.ssid,
+        };
+        match by_ssid.get_mut(&network.ssid) {
+            Some(listed) => {
+                listed.connected |= connected;
+                if network.signal > listed.signal {
+                    listed.signal = network.signal;
+                    listed.security = network.security;
+                }
+            }
+            None => {
+                by_ssid.insert(network.ssid.clone(), network);
+            }
         }
     }
+    let mut networks: Vec<WifiNetwork> = by_ssid.into_values().collect();
+    sort_networks(&mut networks);
 
-    Ok(best.map(|(_, target)| target).unwrap_or(ConnectTarget {
-        ssid: network_id.to_owned(),
-        ap_path: "/".to_owned(),
-        security: WifiSecurity::Psk,
-    }))
+    WifiState {
+        available: true,
+        powered,
+        scanning: false,
+        connected_ssid: networks
+            .iter()
+            .find(|network| network.connected)
+            .map(|network| network.ssid.clone()),
+        networks,
+    }
 }
 
-async fn list_saved_wifi_profiles(
-    conn: &Connection,
-) -> Result<HashMap<String, OwnedObjectPath>, BackendError> {
-    let settings_proxy = NmSettingsProxy::builder(conn)
-        .path(NM_SETTINGS_PATH)
-        .cache_properties(CacheProperties::No)
-        .build()
-        .await
-        .map_err(dbus_err)?;
-
-    let paths = settings_proxy.list_connections().await.map_err(dbus_err)?;
+/// Maps the SSIDs NetworkManager has a profile for to that profile.
+async fn saved_profiles(nm: Service<'_>) -> zbus::Result<HashMap<String, OwnedObjectPath>> {
+    let paths: Vec<OwnedObjectPath> = nm
+        .call(SETTINGS_PATH, SETTINGS_IFACE, "ListConnections", &())
+        .await?;
     let mut profiles = HashMap::new();
-
     for path in paths {
-        let conn_proxy = match NmSettingsConnectionProxy::builder(conn)
-            .path(path.as_ref())
-            .cache_properties(CacheProperties::No)
-            .build()
-            .await
-        {
-            Ok(proxy) => proxy,
-            Err(err) => {
-                log::debug!("skipping NM connection {path}: {err}");
-                continue;
+        let settings: zbus::Result<HashMap<String, Properties>> =
+            nm.call(&path, PROFILE_IFACE, "GetSettings", &()).await;
+        match settings {
+            Ok(settings) => {
+                let wifi = settings.get("802-11-wireless");
+                if let Some(ssid) = wifi.and_then(|wifi| decode_ssid(wifi.get("ssid")?)) {
+                    profiles.entry(ssid).or_insert(path);
+                }
             }
-        };
-        let settings = match conn_proxy.get_settings().await {
-            Ok(settings) => settings,
-            Err(err) => {
-                log::debug!("failed to read NM settings for {path}: {err}");
-                continue;
-            }
-        };
-        if let Some(ssid) = extract_saved_ssid(&settings) {
-            profiles.entry(ssid).or_insert(path);
+            // It may have been deleted in the meantime.
+            Err(err) => log::debug!("skipping NetworkManager profile {path}: {err}"),
         }
     }
-
     Ok(profiles)
 }
 
-fn extract_saved_ssid(settings: &HashMap<String, HashMap<String, OwnedVariant>>) -> Option<String> {
-    let conn_type = settings
-        .get("connection")?
-        .get("type")
-        .and_then(|v| <&str>::try_from(v).ok())?;
-    if conn_type != "802-11-wireless" {
-        return None;
+fn new_profile<'a>(
+    ssid: &'a str,
+    key_mgmt: Option<&'static str>,
+    password: Option<&'a str>,
+) -> Profile<'a> {
+    let mut profile = HashMap::from([
+        (
+            "connection",
+            HashMap::from([
+                ("type", Variant::from("802-11-wireless")),
+                ("id", Variant::from(ssid)),
+            ]),
+        ),
+        (
+            "802-11-wireless",
+            HashMap::from([
+                ("ssid", Variant::from(ssid.as_bytes().to_vec())),
+                ("mode", Variant::from("infrastructure")),
+            ]),
+        ),
+    ]);
+    if let Some(key_mgmt) = key_mgmt {
+        let mut security = HashMap::from([("key-mgmt", Variant::from(key_mgmt))]);
+        if let Some(password) = password {
+            security.insert("psk", Variant::from(password));
+        }
+        profile.insert("802-11-wireless-security", security);
     }
-    let ssid_val = settings.get("802-11-wireless")?.get("ssid")?;
-    let bytes = <Vec<u8>>::try_from(ssid_val.clone()).ok()?;
-    decode_nm_ssid(&bytes)
-}
-
-fn build_open_connection_settings<'a>(
-    ssid: &'a str,
-) -> HashMap<&'a str, HashMap<&'a str, Variant<'a>>> {
-    let mut connection = HashMap::new();
-    connection.insert("type", Variant::from("802-11-wireless"));
-    connection.insert("id", Variant::from(ssid));
-
-    let mut wireless = HashMap::new();
-    wireless.insert("ssid", Variant::from(ssid.as_bytes().to_vec()));
-    wireless.insert("mode", Variant::from("infrastructure"));
-
-    let mut settings = HashMap::new();
-    settings.insert("connection", connection);
-    settings.insert("802-11-wireless", wireless);
-    settings
-}
-
-fn build_psk_connection_settings<'a>(
-    ssid: &'a str,
-    passphrase: &'a str,
-) -> HashMap<&'a str, HashMap<&'a str, Variant<'a>>> {
-    let mut settings = build_open_connection_settings(ssid);
-
-    let mut security = HashMap::new();
-    security.insert("key-mgmt", Variant::from("wpa-psk"));
-    security.insert("psk", Variant::from(passphrase));
-
-    settings.insert("802-11-wireless-security", security);
-    settings
-}
-
-fn dbus_err(err: impl std::fmt::Display) -> BackendError {
-    BackendError::Dbus(err.to_string())
+    profile
 }
 
 #[cfg(test)]
 mod tests {
+    use zbus::names::InterfaceName;
+
     use super::*;
 
-    fn ap(path: &str, ssid: &[u8], strength: u8, wpa: u32, rsn: u32) -> RawAccessPoint {
-        RawAccessPoint {
-            path: path.into(),
-            ssid: ssid.to_vec(),
-            strength,
-            flags: if wpa != 0 || rsn != 0 {
-                NM_802_11_AP_FLAGS_PRIVACY
-            } else {
-                0
-            },
-            wpa_flags: wpa,
-            rsn_flags: rsn,
+    const DEVICE: &str = "/org/freedesktop/NetworkManager/Devices/2";
+
+    fn path(path: &str) -> OwnedObjectPath {
+        OwnedObjectPath::try_from(path).unwrap()
+    }
+
+    fn add<const N: usize>(
+        objects: &mut ManagedObjects,
+        object: &str,
+        interface: &'static str,
+        properties: [(&str, Variant<'_>); N],
+    ) {
+        let interfaces = objects.entry(path(object)).or_default();
+        let entry = interfaces
+            .entry(InterfaceName::from_static_str(interface).unwrap().into())
+            .or_default();
+        for (name, value) in properties {
+            entry.insert(name.to_owned(), value.try_into_owned().unwrap());
         }
     }
 
-    #[test]
-    fn decode_nm_ssid_handles_valid_invalid_and_empty() {
-        assert_eq!(decode_nm_ssid(b"HomeWiFi"), Some("HomeWiFi".into()));
-        assert_eq!(decode_nm_ssid(b" Cafe "), Some(" Cafe ".into()));
-        assert_eq!(decode_nm_ssid(b"Caf\xffNet"), Some("Caf\u{FFFD}Net".into()));
-        assert_eq!(decode_nm_ssid(b""), None);
-        assert_eq!(decode_nm_ssid(b"   \t\n"), None);
+    /// A powered device that sees `aps`: SSID, signal, and supported login methods.
+    fn device_with(aps: &[(&[u8], u8, u32)]) -> ManagedObjects {
+        let mut objects = ManagedObjects::new();
+        let on = [("WirelessEnabled", Variant::from(true))];
+        add(&mut objects, NM_PATH, NM_IFACE, on);
+        for (index, (ssid, strength, methods)) in aps.iter().enumerate() {
+            let properties = [
+                ("Ssid", Variant::from(ssid.to_vec())),
+                ("Strength", Variant::from(*strength)),
+                ("Flags", Variant::from(0u32)),
+                ("WpaFlags", Variant::from(0u32)),
+                ("RsnFlags", Variant::from(*methods)),
+            ];
+            add(
+                &mut objects,
+                &format!("/ap/{index}"),
+                ACCESS_POINT_IFACE,
+                properties,
+            );
+        }
+        let paths: Vec<ObjectPath> = (0..aps.len())
+            .map(|index| ObjectPath::try_from(format!("/ap/{index}")).unwrap())
+            .collect();
+        let seen = [("AccessPoints", Variant::from(paths))];
+        add(&mut objects, DEVICE, WIRELESS_IFACE, seen);
+        objects
+    }
+
+    fn connect_to(objects: &mut ManagedObjects, ap: &str, state: u32) {
+        add(
+            objects,
+            DEVICE,
+            DEVICE_IFACE,
+            [("State", Variant::from(state))],
+        );
+        let active = [(
+            "ActiveAccessPoint",
+            Variant::from(ObjectPath::try_from(ap).unwrap()),
+        )];
+        add(objects, DEVICE, WIRELESS_IFACE, active);
     }
 
     #[test]
-    fn nm_flags_to_security_maps_open_psk_rsn_and_enterprise() {
-        assert_eq!(nm_flags_to_security(0, 0, 0), WifiSecurity::Open);
-        assert_eq!(nm_flags_to_security(0x2, 0, 0), WifiSecurity::Open);
+    fn networks_are_listed_once_connected_first_then_by_signal() {
+        let mut objects = device_with(&[
+            (b"Cafe", 40, 0),
+            (b"Home", 30, AP_KEY_MGMT_PSK),
+            (b"Cafe", 85, 0),
+            (b"Home", 90, AP_KEY_MGMT_SAE),
+            (b"Office", 60, AP_KEY_MGMT_802_1X),
+            (b"", 99, 0),
+            (b" \t", 99, 0),
+            (b"Caf\xff", 10, 0),
+        ]);
+        connect_to(&mut objects, "/ap/1", STATE_ACTIVATED);
+        let known = HashSet::from(["Office".to_owned()]);
+
+        let state = build_state(&objects, &path(DEVICE), &known);
+        assert!(state.available && state.powered);
+        assert_eq!(state.connected_ssid.as_deref(), Some("Home"));
+        let listed: Vec<_> = state
+            .networks
+            .iter()
+            .map(|net| (net.ssid.as_str(), net.signal, net.connected, net.known))
+            .collect();
         assert_eq!(
-            nm_flags_to_security(0x1, 0, NM_802_11_AP_SEC_KEY_MGMT_OWE),
-            WifiSecurity::Open
+            listed,
+            [
+                ("Home", 90, true, false),
+                ("Cafe", 85, false, false),
+                ("Office", 60, false, true),
+                ("Caf\u{FFFD}", 10, false, false),
+            ]
         );
-        assert_eq!(nm_flags_to_security(0x1, 0, 0), WifiSecurity::Psk);
+
+        // The device already names the access point while it is still connecting.
+        connect_to(&mut objects, "/ap/1", STATE_PREPARE);
         assert_eq!(
-            nm_flags_to_security(0x1, NM_802_11_AP_SEC_KEY_MGMT_PSK, 0),
-            WifiSecurity::Psk
+            build_state(&objects, &path(DEVICE), &known).connected_ssid,
+            None
         );
-        assert_eq!(
-            nm_flags_to_security(0x1, 0, 0x8 | 0x80 | NM_802_11_AP_SEC_KEY_MGMT_PSK),
-            WifiSecurity::Psk
-        );
-        assert_eq!(
-            nm_flags_to_security(0x1, 0, NM_802_11_AP_SEC_KEY_MGMT_SAE),
-            WifiSecurity::Psk
-        );
-        assert_eq!(
-            nm_flags_to_security(0x1, 0, NM_802_11_AP_SEC_KEY_MGMT_802_1X),
-            WifiSecurity::Enterprise
-        );
-        assert_eq!(
-            nm_flags_to_security(0x1, NM_802_11_AP_SEC_KEY_MGMT_802_1X, 0),
-            WifiSecurity::Enterprise
-        );
-        assert_eq!(
-            nm_flags_to_security(0x1, 0, NM_802_11_AP_SEC_KEY_MGMT_EAP_SUITE_B_192),
-            WifiSecurity::Enterprise
-        );
+
+        let off = [("WirelessEnabled", Variant::from(false))];
+        add(&mut objects, NM_PATH, NM_IFACE, off);
+        let state = build_state(&objects, &path(DEVICE), &known);
+        assert!(state.available && !state.powered && state.networks.is_empty());
     }
 
     #[test]
-    fn deduplicate_access_points_merges_strongest_preserves_connected_and_sorts() {
-        let aps = vec![
-            ap(
-                "/org/freedesktop/NetworkManager/AccessPoint/1",
-                b"Office",
-                45,
-                0,
-                NM_802_11_AP_SEC_KEY_MGMT_PSK,
-            ),
-            ap(
-                "/org/freedesktop/NetworkManager/AccessPoint/2",
-                b"Office",
-                72,
-                0,
-                NM_802_11_AP_SEC_KEY_MGMT_SAE,
-            ),
-            ap(
-                "/org/freedesktop/NetworkManager/AccessPoint/3",
-                b"Cafe",
-                90,
-                0,
-                0,
-            ),
-            ap(
-                "/org/freedesktop/NetworkManager/AccessPoint/4",
-                b"Strongest",
-                140,
-                0,
-                NM_802_11_AP_SEC_KEY_MGMT_802_1X,
-            ),
-            ap(
-                "/org/freedesktop/NetworkManager/AccessPoint/5",
-                b"",
-                99,
-                0,
-                0,
-            ),
-            ap(
-                "/org/freedesktop/NetworkManager/AccessPoint/6",
-                b"   ",
-                88,
-                0,
-                0,
-            ),
-            ap(
-                "/org/freedesktop/NetworkManager/AccessPoint/7",
-                b"Alpha",
-                90,
-                0,
-                NM_802_11_AP_SEC_KEY_MGMT_PSK,
-            ),
+    fn login_method_follows_what_the_access_point_supports() {
+        assert_eq!(key_mgmt(0, 0), None);
+        assert_eq!(key_mgmt(AP_FLAG_PRIVACY, 0), Some("wpa-psk"));
+        assert_eq!(key_mgmt(1, AP_KEY_MGMT_PSK), Some("wpa-psk"));
+        assert_eq!(key_mgmt(1, AP_KEY_MGMT_SAE), Some("sae"));
+        assert_eq!(
+            key_mgmt(1, AP_KEY_MGMT_SAE | AP_KEY_MGMT_PSK),
+            Some("wpa-psk")
+        );
+        assert_eq!(key_mgmt(1, AP_KEY_MGMT_OWE), Some("owe"));
+        assert_eq!(key_mgmt(1, AP_KEY_MGMT_802_1X), Some("wpa-eap"));
+        assert_eq!(key_mgmt(1, AP_KEY_MGMT_EAP_SUITE_B_192), Some("wpa-eap"));
+    }
+
+    #[test]
+    fn new_profile_holds_the_login_method_and_password() {
+        let open = new_profile("Cafe", None, None);
+        assert!(!open.contains_key("802-11-wireless-security"));
+        assert_eq!(open["connection"]["id"], Variant::from("Cafe"));
+        assert_eq!(
+            open["802-11-wireless"]["ssid"],
+            Variant::from(b"Cafe".to_vec())
+        );
+
+        let secured = &new_profile("Home", Some("sae"), Some("hunter22"));
+        let security = &secured["802-11-wireless-security"];
+        assert_eq!(security["key-mgmt"], Variant::from("sae"));
+        assert_eq!(security["psk"], Variant::from("hunter22"));
+    }
+
+    /// Runs `(state, reason)` pairs through [`activation_outcome`] until one ends the attempt.
+    fn outcome(states: &[(u32, u32)]) -> Option<Result<(), String>> {
+        let mut started = false;
+        states.iter().find_map(|&(state, reason)| {
+            let outcome = activation_outcome(&mut started, state, reason)?;
+            Some(outcome.map_err(|err| err.to_string()))
+        })
+    }
+
+    #[test]
+    fn activation_outcome_ignores_how_the_previous_connection_ends() {
+        // Leaving another network (110, 30), then joining the new one.
+        let joined = [
+            (110, 60),
+            (30, 60),
+            (40, 0),
+            (50, 0),
+            (60, 0),
+            (70, 0),
+            (100, 0),
         ];
-        let known = HashSet::from(["Office".to_owned(), "Strongest".to_owned()]);
+        assert_eq!(outcome(&joined), Some(Ok(())));
+        assert_eq!(outcome(&joined[..6]), None);
 
-        let nets = deduplicate_access_points(
-            &aps,
-            Some("/org/freedesktop/NetworkManager/AccessPoint/1"),
-            &known,
-        );
+        let wrong_password = [(40, 0), (50, 0), (60, 0), (120, REASON_NO_SECRETS)];
+        assert!(matches!(outcome(&wrong_password), Some(Err(text)) if text.contains("password")));
+        let no_address = [(40, 0), (70, 0), (120, REASON_IP_CONFIG_UNAVAILABLE)];
+        assert!(matches!(outcome(&no_address), Some(Err(text)) if text.contains("address")));
 
-        assert_eq!(nets.len(), 4);
-        assert_eq!(nets[0].ssid, "Office");
-        assert!(nets[0].connected);
-        assert!(nets[0].known);
-        assert_eq!(nets[0].signal, 72);
-        assert_eq!(nets[0].security, WifiSecurity::Psk);
-
-        assert_eq!(nets[1].ssid, "Strongest");
-        assert!(!nets[1].connected);
-        assert!(nets[1].known);
-        assert_eq!(nets[1].signal, 100);
-        assert_eq!(nets[1].security, WifiSecurity::Enterprise);
-
-        assert_eq!(nets[2].ssid, "Alpha");
-        assert_eq!(nets[2].signal, 90);
-        assert!(!nets[2].known);
-
-        assert_eq!(nets[3].ssid, "Cafe");
-        assert_eq!(nets[3].signal, 90);
-        assert_eq!(nets[3].security, WifiSecurity::Open);
-    }
-
-    #[test]
-    fn deduplicate_access_points_ignores_root_active_path() {
-        let aps = vec![ap("/", b"Phantom", 60, 0, 0)];
-        let nets = deduplicate_access_points(&aps, Some("/"), &HashSet::new());
-        assert_eq!(nets.len(), 1);
-        assert!(!nets[0].connected);
+        let replaced = [(40, 0), (50, 0), (110, 60)];
+        let canceled = BackendError::Canceled.to_string();
+        assert_eq!(outcome(&replaced), Some(Err(canceled)));
     }
 }

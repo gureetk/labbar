@@ -1,20 +1,24 @@
+//! Bluetooth through BlueZ (`org.bluez`) on the system D-Bus.
+//!
+//! BlueZ announces every change with a signal, so nothing is polled. The signals keep a copy of
+//! its objects up to date.
+
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use futures_util::StreamExt;
 use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
-use zbus::fdo::{DBusProxy, ManagedObjects, ObjectManagerProxy};
-use zbus::message::Type as MessageType;
-use zbus::names::InterfaceName;
-use zbus::proxy::CacheProperties;
-use zbus::{Connection, DBusError, MatchRule, MessageStream};
-use zbus::{ObjectPath, OwnedVariant, Variant};
+use tokio::task::AbortHandle;
+use zbus::fdo::ManagedObjects;
+use zbus::{DBusError, Message, ObjectPath, Variant};
 
-use super::{
-    BackendError, BackendEvent, BluetoothBackend, BluetoothDevice, BluetoothState, BoxFuture,
+use super::dbus::{
+    InterfacesAdded, InterfacesRemoved, NameOwnerChanged, OBJECT_MANAGER_IFACE, PROPERTIES_IFACE,
+    Properties, PropertiesChanged, Service, SystemBus, error_name, is_not_running, property,
 };
+use super::{BackendError, BackendEvent, BluetoothDevice, BluetoothState};
 
 const BLUEZ_SERVICE: &str = "org.bluez";
 const BLUEZ_ROOT_PATH: &str = "/";
@@ -23,12 +27,11 @@ const ADAPTER_IFACE: &str = "org.bluez.Adapter1";
 const DEVICE_IFACE: &str = "org.bluez.Device1";
 const BATTERY_IFACE: &str = "org.bluez.Battery1";
 const AGENT_MANAGER_IFACE: &str = "org.bluez.AgentManager1";
-const PROPERTIES_IFACE: &str = "org.freedesktop.DBus.Properties";
 const AGENT_PATH: &str = "/org/labbar/bluez/agent";
 const AGENT_CAPABILITY: &str = "NoInputNoOutput";
 
-type PropertyMap = HashMap<String, OwnedVariant>;
-type InterfaceMap = HashMap<String, PropertyMap>;
+/// How long a scan runs. Scanning uses power and slows down connected devices.
+const DISCOVERY_TIME: Duration = Duration::from_secs(30);
 
 /// D-Bus error returned by [`LabbarBluezAgent`] for requests the user did not start.
 #[derive(Debug, DBusError)]
@@ -44,7 +47,7 @@ enum BluezAgentError {
 /// no prompt to show for those, so only devices the user picked in labbar (or already trusts) are
 /// approved and everything else is rejected.
 struct LabbarBluezAgent {
-    inner: Arc<BluezInner>,
+    bluez: Bluez,
 }
 
 impl LabbarBluezAgent {
@@ -54,7 +57,7 @@ impl LabbarBluezAgent {
         device: &ObjectPath<'_>,
         allowed: impl FnOnce(&BluezCache, &str) -> bool,
     ) -> Result<(), BluezAgentError> {
-        let cache = self.inner.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let cache = self.bluez.cache();
         if allowed(&cache, device.as_str()) {
             log::debug!("bluez agent approved {request} for {device}");
             Ok(())
@@ -100,7 +103,7 @@ impl LabbarBluezAgent {
 
 /// Returns `true` if `s` looks like a raw MAC address alias (`AA:BB:CC:DD:EE:FF` or
 /// `AA-BB-CC-DD-EE-FF`), ignoring surrounding whitespace.
-pub fn looks_like_mac_alias(s: &str) -> bool {
+fn looks_like_mac_alias(s: &str) -> bool {
     let bytes = s.trim().as_bytes();
     if bytes.len() != 17 {
         return false;
@@ -118,43 +121,6 @@ pub fn looks_like_mac_alias(s: &str) -> bool {
     })
 }
 
-/// Partitions Bluetooth devices into `(paired, discovered)` UI lists:
-/// - `paired`: `paired == true`, sorted with connected devices first, then case-insensitive name.
-/// - `discovered`: `paired == false`, excluding unnamed raw MAC-only BLE spam devices, sorted by
-///   strongest `rssi` descending (unknown `None` last), then case-insensitive name.
-pub fn partition_devices(
-    devices: Vec<BluetoothDevice>,
-) -> (Vec<BluetoothDevice>, Vec<BluetoothDevice>) {
-    let mut paired = Vec::new();
-    let mut discovered = Vec::new();
-
-    for device in devices {
-        if device.paired {
-            paired.push(device);
-        } else if !device.name.trim().is_empty() && !looks_like_mac_alias(&device.name) {
-            discovered.push(device);
-        }
-    }
-
-    paired.sort_by(|a, b| {
-        b.connected
-            .cmp(&a.connected)
-            .then_with(|| cmp_case_insensitive(&a.name, &b.name))
-            .then_with(|| a.name.cmp(&b.name))
-            .then_with(|| a.path.cmp(&b.path))
-    });
-
-    discovered.sort_by(|a, b| {
-        b.rssi
-            .cmp(&a.rssi)
-            .then_with(|| cmp_case_insensitive(&a.name, &b.name))
-            .then_with(|| a.name.cmp(&b.name))
-            .then_with(|| a.path.cmp(&b.path))
-    });
-
-    (paired, discovered)
-}
-
 fn cmp_case_insensitive(a: &str, b: &str) -> Ordering {
     a.chars()
         .flat_map(char::to_lowercase)
@@ -170,9 +136,8 @@ struct AdapterProps {
 #[derive(Debug, Clone, Default)]
 struct DeviceProps {
     address: String,
-    raw_name: Option<String>,
+    name: Option<String>,
     alias: Option<String>,
-    icon: Option<String>,
     paired: bool,
     trusted: bool,
     connected: bool,
@@ -180,57 +145,41 @@ struct DeviceProps {
 }
 
 impl DeviceProps {
-    fn display_name(&self) -> String {
-        if let Some(name) = self
-            .raw_name
+    fn display_name(&self) -> &str {
+        self.name
             .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            name.to_string()
-        } else if let Some(alias) = self
-            .alias
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            alias.to_string()
-        } else {
-            self.address.clone()
-        }
+            .or(self.alias.as_deref())
+            .unwrap_or(&self.address)
     }
 
-    fn apply_properties(&mut self, props: &PropertyMap, invalidated: &[String]) {
-        if let Some(val) = get_string(props, "Address") {
-            self.address = val;
+    fn apply_properties(&mut self, props: &Properties, invalidated: &[String]) {
+        fn update<'a, T: TryFrom<&'a Variant<'static>>>(
+            field: &mut T,
+            props: &'a Properties,
+            name: &str,
+        ) {
+            if let Some(value) = property(props, name) {
+                *field = value;
+            }
         }
-        if let Some(val) = get_string(props, "Name") {
-            self.raw_name = non_empty_trimmed(val);
+        update(&mut self.address, props, "Address");
+        update(&mut self.paired, props, "Paired");
+        update(&mut self.trusted, props, "Trusted");
+        update(&mut self.connected, props, "Connected");
+        if let Some(name) = property(props, "Name") {
+            self.name = non_empty_trimmed(name);
         }
-        if let Some(val) = get_string(props, "Alias") {
-            self.alias = non_empty_trimmed(val);
+        if let Some(alias) = property(props, "Alias") {
+            self.alias = non_empty_trimmed(alias);
         }
-        if let Some(val) = get_string(props, "Icon") {
-            self.icon = non_empty_trimmed(val);
-        }
-        if let Some(val) = get_bool(props, "Paired") {
-            self.paired = val;
-        }
-        if let Some(val) = get_bool(props, "Trusted") {
-            self.trusted = val;
-        }
-        if let Some(val) = get_bool(props, "Connected") {
-            self.connected = val;
-        }
-        if let Some(val) = get_i16(props, "RSSI") {
-            self.rssi = Some(val);
+        if let Some(rssi) = property(props, "RSSI") {
+            self.rssi = Some(rssi);
         }
 
         for key in invalidated {
             match key.as_str() {
-                "Name" => self.raw_name = None,
+                "Name" => self.name = None,
                 "Alias" => self.alias = None,
-                "Icon" => self.icon = None,
                 "RSSI" => self.rssi = None,
                 _ => {}
             }
@@ -246,7 +195,8 @@ struct BluezCache {
     connecting: BTreeSet<String>,
     /// Devices with a `Pair` call in flight that the user started.
     pairing: BTreeSet<String>,
-    last_error: Option<String>,
+    /// Paths of the discovered devices in the order they are listed.
+    listed: Vec<String>,
     last_emitted: Option<BluetoothState>,
 }
 
@@ -296,22 +246,18 @@ impl BluezCache {
             .map(|(path, props)| (path.as_str(), props))
     }
 
-    fn active_adapter_path(&self) -> Option<String> {
-        self.adapters.keys().next().cloned()
-    }
-
-    fn apply_interface_props(&mut self, path: &str, iface: &str, props: &PropertyMap) {
+    fn apply_interface_props(&mut self, path: &str, iface: &str, props: &Properties) {
         match iface {
             ADAPTER_IFACE => {
-                let entry = self.adapters.entry(path.to_string()).or_default();
-                apply_adapter_props(entry, props);
+                self.adapters.entry(path.to_string()).or_default();
+                self.apply_adapter_props(path, props);
             }
             DEVICE_IFACE => {
                 let entry = self.devices.entry(path.to_string()).or_default();
                 entry.apply_properties(props, &[]);
             }
             BATTERY_IFACE => {
-                if let Some(pct) = get_u8(props, "Percentage") {
+                if let Some(pct) = property(props, "Percentage") {
                     self.batteries.insert(path.to_string(), pct);
                 }
             }
@@ -319,7 +265,23 @@ impl BluezCache {
         }
     }
 
-    fn apply_interfaces_added(&mut self, path: &str, interfaces: &InterfaceMap) {
+    fn apply_adapter_props(&mut self, path: &str, props: &Properties) {
+        let Some(adapter) = self.adapters.get_mut(path) else {
+            return;
+        };
+        if let Some(powered) = property(props, "Powered") {
+            adapter.powered = powered;
+        }
+        if let Some(discovering) = property(props, "Discovering") {
+            if discovering && !adapter.discovering {
+                // A new scan is the one time the list may change its order.
+                self.listed.clear();
+            }
+            adapter.discovering = discovering;
+        }
+    }
+
+    fn apply_interfaces_added(&mut self, path: &str, interfaces: &HashMap<String, Properties>) {
         for (iface, props) in interfaces {
             self.apply_interface_props(path, iface.as_str(), props);
         }
@@ -348,22 +310,18 @@ impl BluezCache {
         &mut self,
         path: &str,
         iface: &str,
-        changed: &PropertyMap,
+        changed: &Properties,
         invalidated: &[String],
     ) {
         match iface {
-            ADAPTER_IFACE => {
-                if let Some(adapter) = self.adapters.get_mut(path) {
-                    apply_adapter_props(adapter, changed);
-                }
-            }
+            ADAPTER_IFACE => self.apply_adapter_props(path, changed),
             DEVICE_IFACE => {
                 if let Some(device) = self.devices.get_mut(path) {
                     device.apply_properties(changed, invalidated);
                 }
             }
             BATTERY_IFACE => {
-                if let Some(pct) = get_u8(changed, "Percentage") {
+                if let Some(pct) = property(changed, "Percentage") {
                     self.batteries.insert(path.to_string(), pct);
                 } else if invalidated.iter().any(|k| k == "Percentage") {
                     self.batteries.remove(path);
@@ -373,62 +331,89 @@ impl BluezCache {
         }
     }
 
-    fn snapshot(&self) -> BluetoothState {
+    fn snapshot(&mut self) -> BluetoothState {
         let Some((adapter_path, adapter)) = self.active_adapter() else {
-            return BluetoothState {
-                available: false,
-                last_error: self.last_error.clone(),
-                ..BluetoothState::default()
-            };
+            return BluetoothState::default();
         };
-
+        let (powered, discovering) = (adapter.powered, adapter.discovering);
         let prefix = format!("{adapter_path}/");
-        let devices = self
+        self.list_discovered(&prefix);
+
+        let mut paired: Vec<BluetoothDevice> = self
             .devices
             .iter()
-            .filter(|(path, _)| path.starts_with(&prefix))
-            .map(|(path, props)| BluetoothDevice {
-                path: path.clone(),
-                address: props.address.clone(),
-                name: props.display_name(),
-                icon: props.icon.clone(),
-                paired: props.paired,
-                connected: props.connected,
-                connecting: self.connecting.contains(path),
-                battery_percent: self.batteries.get(path).copied(),
-                rssi: props.rssi,
-            })
+            .filter(|(path, props)| props.paired && path.starts_with(&prefix))
+            .map(|(path, props)| self.device(path, props))
             .collect();
-
-        let (paired, discovered) = partition_devices(devices);
+        paired.sort_by(|a, b| {
+            b.connected
+                .cmp(&a.connected)
+                .then_with(|| cmp_case_insensitive(&a.name, &b.name))
+        });
+        let discovered = self
+            .listed
+            .iter()
+            .filter_map(|path| Some(self.device(path, self.devices.get(path)?)))
+            .collect();
 
         BluetoothState {
             available: true,
-            powered: adapter.powered,
-            discovering: adapter.discovering,
-            last_error: self.last_error.clone(),
+            powered,
+            discovering,
             paired,
             discovered,
         }
     }
 
-    fn take_changed_snapshot(&mut self, force: bool) -> Option<BluetoothState> {
-        let next = self.snapshot();
-        if force || self.last_emitted.as_ref() != Some(&next) {
-            self.last_emitted = Some(next.clone());
-            Some(next)
-        } else {
-            None
+    /// Brings `listed` up to date without moving devices that are already in it, so that a row
+    /// never slips away from under the pointer. New devices go to the end, strongest signal first.
+    ///
+    /// Devices without a name are left out. There can be dozens, and nobody could tell them apart.
+    fn list_discovered(&mut self, adapter_prefix: &str) {
+        let mut wanted: Vec<(&String, &DeviceProps)> = self
+            .devices
+            .iter()
+            .filter(|(path, props)| {
+                !props.paired
+                    && path.starts_with(adapter_prefix)
+                    && !looks_like_mac_alias(props.display_name())
+            })
+            .collect();
+        wanted.sort_by(|(_, a), (_, b)| {
+            b.rssi
+                .cmp(&a.rssi)
+                .then_with(|| cmp_case_insensitive(a.display_name(), b.display_name()))
+        });
+
+        self.listed
+            .retain(|listed| wanted.iter().any(|(path, _)| *path == listed));
+        for (path, _) in wanted {
+            if !self.listed.contains(path) {
+                self.listed.push(path.clone());
+            }
         }
     }
-}
 
-fn apply_adapter_props(adapter: &mut AdapterProps, props: &PropertyMap) {
-    if let Some(powered) = get_bool(props, "Powered") {
-        adapter.powered = powered;
+    fn device(&self, path: &str, props: &DeviceProps) -> BluetoothDevice {
+        BluetoothDevice {
+            path: path.to_owned(),
+            address: props.address.clone(),
+            name: props.display_name().to_owned(),
+            paired: props.paired,
+            connected: props.connected,
+            connecting: self.connecting.contains(path),
+            battery_percent: self.batteries.get(path).copied(),
+        }
     }
-    if let Some(discovering) = get_bool(props, "Discovering") {
-        adapter.discovering = discovering;
+
+    /// Returns the state if it differs from the last one returned.
+    fn take_changed_snapshot(&mut self) -> Option<BluetoothState> {
+        let next = self.snapshot();
+        if self.last_emitted.as_ref() == Some(&next) {
+            return None;
+        }
+        self.last_emitted = Some(next.clone());
+        Some(next)
     }
 }
 
@@ -443,573 +428,315 @@ fn non_empty_trimmed(value: String) -> Option<String> {
     }
 }
 
-fn get_string(props: &PropertyMap, key: &str) -> Option<String> {
-    props.get(key).and_then(|v| match &**v {
-        Variant::Str(s) => Some(s.as_str().to_string()),
-        _ => None,
-    })
-}
-
-fn get_bool(props: &PropertyMap, key: &str) -> Option<bool> {
-    props.get(key).and_then(|v| bool::try_from(v).ok())
-}
-
-fn get_i16(props: &PropertyMap, key: &str) -> Option<i16> {
-    props.get(key).and_then(|v| i16::try_from(v).ok())
-}
-
-fn get_u8(props: &PropertyMap, key: &str) -> Option<u8> {
-    props.get(key).and_then(|v| u8::try_from(v).ok())
-}
-
-struct BluezInner {
-    conn: Mutex<Option<Connection>>,
+struct Shared {
+    /// Not shared with other backends: while a scan floods this connection with signals, their
+    /// calls would have to wait.
+    bus: SystemBus,
     cache: Mutex<BluezCache>,
-    tx: mpsc::UnboundedSender<BackendEvent>,
+    events: mpsc::UnboundedSender<BackendEvent>,
+    discovery_timeout: Mutex<Option<AbortHandle>>,
 }
 
-impl BluezInner {
-    fn connection(&self) -> Result<Connection, BackendError> {
-        self.conn
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-            .ok_or_else(|| BackendError::Unavailable("system D-Bus connection unavailable".into()))
-    }
+#[derive(Clone)]
+pub struct Bluez(Arc<Shared>);
 
-    fn adapter_path(&self) -> Result<String, BackendError> {
-        self.cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .active_adapter_path()
-            .ok_or_else(|| BackendError::Unavailable("no Bluetooth adapter available".into()))
-    }
-
-    fn emit_if_changed(&self, force: bool) {
-        let maybe_state = self
-            .cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take_changed_snapshot(force);
-        if let Some(state) = maybe_state {
-            let _ = self.tx.send(BackendEvent::BluetoothUpdated(state));
-        }
-    }
-
-    /// Marks `path` as connecting or not. Returns `false` if it already was.
-    fn set_connecting(&self, path: &str, connecting: bool) -> bool {
-        let changed = {
-            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            if connecting {
-                cache.connecting.insert(path.to_string())
-            } else {
-                cache.connecting.remove(path)
-            }
-        };
-        self.emit_if_changed(false);
-        changed
-    }
-
-    fn set_pairing(&self, path: &str, pairing: bool) {
-        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        if pairing {
-            cache.pairing.insert(path.to_string());
-        } else {
-            cache.pairing.remove(path);
-        }
-    }
-
-    fn clear_error(&self) {
-        let changed = {
-            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            cache.last_error.take().is_some()
-        };
-        if changed {
-            self.emit_if_changed(false);
-        }
-    }
-
-    fn record_error(&self, err: BackendError) -> BackendError {
-        let msg = err.to_string();
-        {
-            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            cache.last_error = Some(msg.clone());
-        }
-        self.emit_if_changed(false);
-        let _ = self.tx.send(BackendEvent::BluetoothError(msg));
-        err
-    }
-}
-
-/// Event-driven BlueZ (`org.bluez`) backend over system D-Bus with zero polling.
-pub struct BluezBackend {
-    inner: Arc<BluezInner>,
-    task: JoinHandle<()>,
-}
-
-impl Drop for BluezBackend {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
-
-impl BluezBackend {
-    /// Spawns the event-driven BlueZ D-Bus listener on the current Tokio runtime.
-    ///
-    /// Emits `BluetoothState { available: false, .. }` when system D-Bus, `org.bluez`,
-    /// or any `org.bluez.Adapter1` is unavailable.
-    pub fn spawn(tx: mpsc::UnboundedSender<BackendEvent>) -> Self {
-        let inner = Arc::new(BluezInner {
-            conn: Mutex::new(None),
+impl Bluez {
+    /// Starts watching BlueZ in the background. It may be started or restarted at any time.
+    pub fn spawn(events: mpsc::UnboundedSender<BackendEvent>) -> Self {
+        let bluez = Self(Arc::new(Shared {
+            bus: SystemBus::default(),
             cache: Mutex::new(BluezCache::default()),
-            tx,
+            events,
+            discovery_timeout: Mutex::new(None),
+        }));
+        let watcher = bluez.clone();
+        tokio::spawn(async move {
+            if let Err(err) = watcher.watch().await {
+                log::warn!("stopped watching BlueZ: {err}");
+            }
         });
-        let worker_inner = Arc::clone(&inner);
-        let task = tokio::spawn(async move {
-            run_watcher(worker_inner).await;
-        });
-        Self { inner, task }
-    }
-}
-
-async fn run_watcher(inner: Arc<BluezInner>) {
-    let conn = match Connection::system().await {
-        Ok(conn) => conn,
-        Err(err) => {
-            log::warn!("bluez backend unavailable (system D-Bus connect failed): {err}");
-            inner.emit_if_changed(true);
-            return;
-        }
-    };
-
-    *inner.conn.lock().unwrap_or_else(|e| e.into_inner()) = Some(conn.clone());
-
-    let agent = LabbarBluezAgent {
-        inner: Arc::clone(&inner),
-    };
-    if let Err(err) = conn.object_server().at(AGENT_PATH, agent).await {
-        log::warn!("failed to export org.bluez.Agent1 at {AGENT_PATH}: {err}");
+        bluez
     }
 
-    let dbus_proxy = match DBusProxy::new(&conn).await {
-        Ok(proxy) => proxy,
-        Err(err) => {
-            log::warn!("bluez backend failed to create DBusProxy: {err}");
-            inner.emit_if_changed(true);
-            return;
-        }
-    };
-    let mut owner_stream = match dbus_proxy
-        .receive_name_owner_changed_with_args(&[(0, BLUEZ_SERVICE)])
-        .await
-    {
-        Ok(stream) => stream,
-        Err(err) => {
-            log::warn!("bluez backend failed to subscribe to NameOwnerChanged: {err}");
-            inner.emit_if_changed(true);
-            return;
-        }
-    };
+    pub async fn set_powered(&self, powered: bool) -> Result<(), BackendError> {
+        let adapter = self.require_adapter()?;
+        self.service()
+            .await?
+            .set_property(&adapter, ADAPTER_IFACE, "Powered", Variant::from(powered))
+            .await?;
+        Ok(())
+    }
 
-    let obj_manager = match ObjectManagerProxy::builder(&conn)
-        .destination(BLUEZ_SERVICE)
-        .path(BLUEZ_ROOT_PATH)
-        .cache_properties(CacheProperties::No)
-        .build()
-        .await
-    {
-        Ok(proxy) => proxy,
-        Err(err) => {
-            log::warn!("bluez backend failed to build ObjectManagerProxy: {err}");
-            inner.emit_if_changed(true);
-            return;
-        }
-    };
-
-    let mut added_stream = match obj_manager.receive_interfaces_added().await {
-        Ok(stream) => stream,
-        Err(err) => {
-            log::warn!("bluez backend failed to subscribe to InterfacesAdded: {err}");
-            inner.emit_if_changed(true);
-            return;
-        }
-    };
-
-    let mut removed_stream = match obj_manager.receive_interfaces_removed().await {
-        Ok(stream) => stream,
-        Err(err) => {
-            log::warn!("bluez backend failed to subscribe to InterfacesRemoved: {err}");
-            inner.emit_if_changed(true);
-            return;
-        }
-    };
-
-    let props_rule = match MatchRule::builder()
-        .msg_type(MessageType::Signal)
-        .sender(BLUEZ_SERVICE)
-        .interface(PROPERTIES_IFACE)
-        .member("PropertiesChanged")
-        .build()
-    {
-        Ok(rule) => rule,
-        Err(err) => {
-            log::warn!("bluez backend failed to build PropertiesChanged match rule: {err}");
-            inner.emit_if_changed(true);
-            return;
-        }
-    };
-
-    let mut props_stream = match MessageStream::for_match_rule(props_rule, &conn, None).await {
-        Ok(stream) => stream,
-        Err(err) => {
-            log::warn!("bluez backend failed to subscribe to PropertiesChanged: {err}");
-            inner.emit_if_changed(true);
-            return;
-        }
-    };
-
-    // Initial snapshot after subscriptions are live so no transitions are missed.
-    sync_from_bluez(&conn, &obj_manager, &inner, true).await;
-
-    loop {
-        tokio::select! {
-            owner_evt = owner_stream.next() => {
-                let Some(signal) = owner_evt else {
-                    break;
-                };
-                if let Ok(args) = signal.args()
-                    && args.name().as_str() == BLUEZ_SERVICE {
-                        let has_owner = args.new_owner().as_ref().is_some_and(|s| !s.is_empty());
-                        if has_owner {
-                            sync_from_bluez(&conn, &obj_manager, &inner, false).await;
-                        } else {
-                            inner.cache.lock().unwrap_or_else(|e| e.into_inner()).clear_objects();
-                            inner.emit_if_changed(false);
-                        }
-                    }
-            }
-            added_evt = added_stream.next() => {
-                let Some(signal) = added_evt else {
-                    break;
-                };
-                if let Ok(args) = signal.args() {
-                    let path = args.object_path().as_str();
-                    if let Ok(interfaces) = decode_interfaces_added(args.interfaces_and_properties()) {
-                        inner
-                            .cache
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .apply_interfaces_added(path, &interfaces);
-                        inner.emit_if_changed(false);
-                    }
+    /// Starts or stops scanning for new devices. A scan stops by itself after [`DISCOVERY_TIME`].
+    pub async fn set_discovery(&self, enabled: bool) -> Result<(), BackendError> {
+        let timeout = enabled.then(|| {
+            let bluez = self.clone();
+            let timeout = tokio::spawn(async move {
+                tokio::time::sleep(DISCOVERY_TIME).await;
+                if let Err(err) = bluez.call_discovery(false).await {
+                    log::warn!("failed to end the Bluetooth scan: {err}");
                 }
+            });
+            timeout.abort_handle()
+        });
+        let previous = {
+            let mut current = self
+                .0
+                .discovery_timeout
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::mem::replace(&mut *current, timeout)
+        };
+        if let Some(previous) = previous {
+            previous.abort();
+        }
+        self.call_discovery(enabled).await
+    }
+
+    async fn call_discovery(&self, enabled: bool) -> Result<(), BackendError> {
+        let adapter = self.require_adapter()?;
+        let method = if enabled {
+            "StartDiscovery"
+        } else {
+            "StopDiscovery"
+        };
+        match self.call(&adapter, ADAPTER_IFACE, method).await {
+            Err(BackendError::Dbus(err)) if is_ignorable_discovery_error(enabled, &err) => Ok(()),
+            result => result,
+        }
+    }
+
+    pub async fn connect(&self, device: &str) -> Result<(), BackendError> {
+        self.while_connecting(device, self.call_connect(device))
+            .await
+    }
+
+    pub async fn disconnect(&self, device: &str) -> Result<(), BackendError> {
+        self.call(device, DEVICE_IFACE, "Disconnect").await
+    }
+
+    pub async fn pair_and_connect(&self, device: &str) -> Result<(), BackendError> {
+        self.while_connecting(device, async {
+            self.cache().pairing.insert(device.to_owned());
+            let paired = self.call(device, DEVICE_IFACE, "Pair").await;
+            self.cache().pairing.remove(device);
+            match paired {
+                Err(BackendError::Dbus(err)) if is_already_exists_error(&err) => {}
+                result => result?,
             }
-            removed_evt = removed_stream.next() => {
-                let Some(signal) = removed_evt else {
-                    break;
-                };
-                if let Ok(args) = signal.args() {
-                    let path = args.object_path().as_str();
-                    let interfaces: Vec<String> = args
-                        .interfaces()
-                        .iter()
-                        .map(|iface| iface.as_str().to_string())
-                        .collect();
-                    inner
-                        .cache
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .apply_interfaces_removed(path, &interfaces);
-                    inner.emit_if_changed(false);
-                }
-            }
-            props_evt = props_stream.next() => {
-                let Some(msg_res) = props_evt else {
-                    break;
-                };
-                if let Ok(msg) = msg_res {
-                    let header = msg.header();
-                    let Some(path) = header.path().map(|p| p.as_str().to_string()) else {
+            self.service()
+                .await?
+                .set_property(device, DEVICE_IFACE, "Trusted", Variant::from(true))
+                .await?;
+            self.call_connect(device).await
+        })
+        .await
+    }
+
+    /// Runs `action` while the device is marked as connecting. Does nothing if it already is, so
+    /// a second click cannot end the approval of an attempt that is still running.
+    async fn while_connecting(
+        &self,
+        device: &str,
+        action: impl Future<Output = Result<(), BackendError>>,
+    ) -> Result<(), BackendError> {
+        if !self.cache().connecting.insert(device.to_owned()) {
+            return Ok(());
+        }
+        self.publish();
+        let result = action.await;
+        self.cache().connecting.remove(device);
+        self.publish();
+        result
+    }
+
+    async fn call_connect(&self, device: &str) -> Result<(), BackendError> {
+        self.call(device, DEVICE_IFACE, "Connect")
+            .await
+            .map_err(explain_connect_error)
+    }
+
+    async fn call(&self, path: &str, interface: &str, method: &str) -> Result<(), BackendError> {
+        self.service()
+            .await?
+            .call::<_, ()>(path, interface, method, &())
+            .await?;
+        Ok(())
+    }
+
+    async fn service(&self) -> Result<Service<'_>, BackendError> {
+        Ok(Service {
+            conn: self.0.bus.get().await?,
+            name: BLUEZ_SERVICE,
+        })
+    }
+
+    fn cache(&self) -> MutexGuard<'_, BluezCache> {
+        self.0.cache.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn require_adapter(&self) -> Result<String, BackendError> {
+        self.cache()
+            .active_adapter()
+            .map(|(path, _)| path.to_owned())
+            .ok_or_else(|| BackendError::Unavailable("No Bluetooth adapter found".into()))
+    }
+
+    fn publish(&self) {
+        if let Some(state) = self.cache().take_changed_snapshot() {
+            let _ = self.0.events.send(BackendEvent::BluetoothUpdated(state));
+        }
+    }
+
+    /// Keeps the state up to date until the bus connection is lost.
+    async fn watch(&self) -> Result<(), BackendError> {
+        let bluez = self.service().await?;
+        let agent = LabbarBluezAgent {
+            bluez: self.clone(),
+        };
+        bluez.conn.object_server().at(AGENT_PATH, agent).await?;
+
+        // Subscribe before the first read, so that no change is missed in between.
+        let mut owners = bluez.owner_changes().await?;
+        let mut added = bluez
+            .signals(OBJECT_MANAGER_IFACE, "InterfacesAdded")
+            .await?;
+        let mut removed = bluez
+            .signals(OBJECT_MANAGER_IFACE, "InterfacesRemoved")
+            .await?;
+        let mut changed = bluez.signals(PROPERTIES_IFACE, "PropertiesChanged").await?;
+
+        let mut owner = bluez.owner().await?;
+        self.read_all(bluez).await;
+        loop {
+            tokio::select! {
+                Some(Ok(message)) = owners.next() => {
+                    let Ok((_, _, new_owner)) = message.body().deserialize::<NameOwnerChanged>()
+                    else {
                         continue;
                     };
-                    if let Ok((iface, changed, invalidated)) =
-                        msg.body().deserialize::<(String, PropertyMap, Vec<String>)>()
-                    {
-                        inner
-                            .cache
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .apply_properties_changed(&path, &iface, &changed, &invalidated);
-                        inner.emit_if_changed(false);
+                    if new_owner.is_empty() {
+                        owner = None;
+                        self.cache().clear_objects();
+                        self.publish();
+                    } else {
+                        owner = Some(new_owner);
+                        self.read_all(bluez).await;
                     }
+                }
+                Some(Ok(message)) = added.next() => {
+                    if is_from(&message, owner.as_deref())
+                        && let Ok((path, interfaces)) =
+                            message.body().deserialize::<InterfacesAdded>()
+                    {
+                        self.cache().apply_interfaces_added(&path, &interfaces);
+                        self.publish();
+                    }
+                }
+                Some(Ok(message)) = removed.next() => {
+                    if is_from(&message, owner.as_deref())
+                        && let Ok((path, interfaces)) =
+                            message.body().deserialize::<InterfacesRemoved>()
+                    {
+                        self.cache().apply_interfaces_removed(&path, &interfaces);
+                        self.publish();
+                    }
+                }
+                Some(Ok(message)) = changed.next() => {
+                    if is_from(&message, owner.as_deref())
+                        && let Some(path) = message.header().path()
+                        && let Ok((interface, changed, invalidated)) =
+                            message.body().deserialize::<PropertiesChanged>()
+                    {
+                        self.cache()
+                            .apply_properties_changed(path, &interface, &changed, &invalidated);
+                        self.publish();
+                    }
+                }
+                else => {
+                    self.cache().clear_objects();
+                    self.publish();
+                    return Err(BackendError::Unavailable("system bus connection lost".into()));
                 }
             }
         }
     }
-}
 
-fn decode_interfaces_added(
-    raw: &HashMap<InterfaceName<'_>, HashMap<&str, Variant<'_>>>,
-) -> Result<InterfaceMap, zbus::Error> {
-    let mut out = HashMap::with_capacity(raw.len());
-    for (iface, props) in raw {
-        let mut owned_props = HashMap::with_capacity(props.len());
-        for (&key, val) in props {
-            owned_props.insert(key.to_string(), val.try_to_owned()?);
+    async fn read_all(&self, bluez: Service<'_>) {
+        match bluez.objects(BLUEZ_ROOT_PATH).await {
+            Ok(objects) => {
+                self.cache().replace_from_managed_objects(&objects);
+                register_agent(bluez).await;
+            }
+            Err(err) => {
+                if is_not_running(&err) {
+                    log::debug!("BlueZ is not running");
+                } else {
+                    log::warn!("failed to read the Bluetooth state from BlueZ: {err}");
+                }
+                self.cache().clear_objects();
+            }
         }
-        out.insert(iface.as_str().to_string(), owned_props);
-    }
-    Ok(out)
-}
-
-async fn sync_from_bluez(
-    conn: &Connection,
-    obj_manager: &ObjectManagerProxy<'_>,
-    inner: &BluezInner,
-    force_emit: bool,
-) {
-    match obj_manager.get_managed_objects().await {
-        Ok(objects) => {
-            inner
-                .cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .replace_from_managed_objects(&objects);
-            inner.emit_if_changed(force_emit);
-            register_agent(conn).await;
-        }
-        Err(err) => {
-            log::info!("org.bluez unavailable: {err}");
-            inner
-                .cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clear_objects();
-            inner.emit_if_changed(force_emit);
-        }
+        self.publish();
     }
 }
 
-async fn register_agent(conn: &Connection) {
-    let agent_path = match ObjectPath::try_from(AGENT_PATH) {
-        Ok(path) => path,
-        Err(err) => {
-            log::warn!("invalid BlueZ agent object path {AGENT_PATH}: {err}");
-            return;
-        }
-    };
-    let result = conn
-        .call_method(
-            Some(BLUEZ_SERVICE),
+/// Whether the signal comes from BlueZ itself. Any program on the system bus can send a signal
+/// that looks like it, and the state decides which devices the pairing agent trusts.
+fn is_from(message: &Message, owner: Option<&str>) -> bool {
+    owner.is_some() && message.header().sender().map(|name| name.as_str()) == owner
+}
+
+async fn register_agent(bluez: Service<'_>) {
+    let agent = ObjectPath::from_static_str_unchecked(AGENT_PATH);
+    let result: zbus::Result<()> = bluez
+        .call(
             BLUEZ_MANAGER_PATH,
-            Some(AGENT_MANAGER_IFACE),
+            AGENT_MANAGER_IFACE,
             "RegisterAgent",
-            &(agent_path, AGENT_CAPABILITY),
+            &(agent, AGENT_CAPABILITY),
         )
         .await;
     if let Err(err) = result
         && !is_already_exists_error(&err)
     {
-        log::warn!("failed to register BlueZ Agent1: {err}");
+        log::warn!("BlueZ cannot ask labbar about pairing: {err}");
     }
-}
-
-async fn set_property(
-    conn: &Connection,
-    path: &str,
-    iface: &str,
-    property: &str,
-    value: Variant<'_>,
-) -> Result<(), BackendError> {
-    let obj_path = ObjectPath::try_from(path).map_err(|e| BackendError::Dbus(e.to_string()))?;
-    conn.call_method(
-        Some(BLUEZ_SERVICE),
-        obj_path,
-        Some(PROPERTIES_IFACE),
-        "Set",
-        &(iface, property, value),
-    )
-    .await
-    .map_err(|e| BackendError::Dbus(e.to_string()))?;
-    Ok(())
-}
-
-async fn call_no_args(
-    conn: &Connection,
-    path: &str,
-    iface: &str,
-    method: &str,
-) -> Result<(), zbus::Error> {
-    let obj_path = ObjectPath::try_from(path)?;
-    conn.call_method(Some(BLUEZ_SERVICE), obj_path, Some(iface), method, &())
-        .await?;
-    Ok(())
 }
 
 fn is_already_exists_error(err: &zbus::Error) -> bool {
-    matches!(err, zbus::Error::MethodError(name, _, _) if name.as_str() == "org.bluez.Error.AlreadyExists")
+    error_name(err) == Some("org.bluez.Error.AlreadyExists")
 }
 
-fn is_ignorable_discovery_error(enabled: bool, err_name: &str, msg: &str) -> bool {
-    let lower = msg.to_ascii_lowercase();
-    if enabled {
-        err_name == "org.bluez.Error.InProgress"
-            || lower.contains("already in progress")
-            || lower.contains("already discovering")
-    } else {
-        lower.contains("no discovery started")
-            || lower.contains("not discovering")
-            || lower.contains("no discovery in progress")
-    }
-}
-
-fn error_parts(err: &zbus::Error) -> (&str, &str) {
+/// Whether the scan already was in the requested state.
+fn is_ignorable_discovery_error(enabled: bool, err: &zbus::Error) -> bool {
     match err {
-        zbus::Error::MethodError(name, msg, _) => (name.as_str(), msg.as_deref().unwrap_or("")),
-        _ => ("", ""),
+        zbus::Error::MethodError(name, detail, _) => {
+            is_ignorable_discovery_reply(enabled, name, detail.as_deref().unwrap_or_default())
+        }
+        _ => false,
     }
 }
 
-impl BluetoothBackend for BluezBackend {
-    fn set_powered(&self, powered: bool) -> BoxFuture<'_, Result<(), BackendError>> {
-        let inner = Arc::clone(&self.inner);
-        Box::pin(async move {
-            let conn = match inner.connection() {
-                Ok(c) => c,
-                Err(e) => return Err(inner.record_error(e)),
-            };
-            let adapter_path = match inner.adapter_path() {
-                Ok(p) => p,
-                Err(e) => return Err(inner.record_error(e)),
-            };
-            match set_property(
-                &conn,
-                &adapter_path,
-                ADAPTER_IFACE,
-                "Powered",
-                Variant::from(powered),
-            )
-            .await
-            {
-                Ok(()) => {
-                    inner.clear_error();
-                    Ok(())
-                }
-                Err(e) => Err(inner.record_error(e)),
-            }
-        })
+fn is_ignorable_discovery_reply(enabled: bool, name: &str, detail: &str) -> bool {
+    if enabled {
+        name == "org.bluez.Error.InProgress"
+    } else {
+        // The adapter is not ready while it is switched off, which also ends a scan.
+        name == "org.bluez.Error.NotReady"
+            || (name == "org.bluez.Error.Failed" && detail == "No discovery started")
     }
+}
 
-    fn set_discovery(&self, enabled: bool) -> BoxFuture<'_, Result<(), BackendError>> {
-        let inner = Arc::clone(&self.inner);
-        Box::pin(async move {
-            let conn = match inner.connection() {
-                Ok(c) => c,
-                Err(e) => return Err(inner.record_error(e)),
-            };
-            let adapter_path = match inner.adapter_path() {
-                Ok(p) => p,
-                Err(e) => return Err(inner.record_error(e)),
-            };
-            let method = if enabled {
-                "StartDiscovery"
-            } else {
-                "StopDiscovery"
-            };
-            match call_no_args(&conn, &adapter_path, ADAPTER_IFACE, method).await {
-                Ok(()) => {
-                    inner.clear_error();
-                    Ok(())
-                }
-                Err(err) => {
-                    let (name, msg) = error_parts(&err);
-                    if is_ignorable_discovery_error(enabled, name, msg) {
-                        Ok(())
-                    } else {
-                        Err(inner.record_error(BackendError::Dbus(err.to_string())))
-                    }
-                }
-            }
-        })
-    }
-
-    fn connect(&self, device_path: &str) -> BoxFuture<'_, Result<(), BackendError>> {
-        let inner = Arc::clone(&self.inner);
-        let path = device_path.to_string();
-        Box::pin(async move {
-            let conn = match inner.connection() {
-                Ok(c) => c,
-                Err(e) => return Err(inner.record_error(e)),
-            };
-            inner.set_connecting(&path, true);
-            let result = call_no_args(&conn, &path, DEVICE_IFACE, "Connect").await;
-            inner.set_connecting(&path, false);
-            match result {
-                Ok(()) => {
-                    inner.clear_error();
-                    Ok(())
-                }
-                Err(err) => Err(inner.record_error(BackendError::Dbus(err.to_string()))),
-            }
-        })
-    }
-
-    fn disconnect(&self, device_path: &str) -> BoxFuture<'_, Result<(), BackendError>> {
-        let inner = Arc::clone(&self.inner);
-        let path = device_path.to_string();
-        Box::pin(async move {
-            let conn = match inner.connection() {
-                Ok(c) => c,
-                Err(e) => return Err(inner.record_error(e)),
-            };
-            match call_no_args(&conn, &path, DEVICE_IFACE, "Disconnect").await {
-                Ok(()) => {
-                    inner.clear_error();
-                    Ok(())
-                }
-                Err(err) => Err(inner.record_error(BackendError::Dbus(err.to_string()))),
-            }
-        })
-    }
-
-    fn pair_and_connect(&self, device_path: &str) -> BoxFuture<'_, Result<(), BackendError>> {
-        let inner = Arc::clone(&self.inner);
-        let path = device_path.to_string();
-        Box::pin(async move {
-            let conn = match inner.connection() {
-                Ok(c) => c,
-                Err(e) => return Err(inner.record_error(e)),
-            };
-            if !inner.set_connecting(&path, true) {
-                // A repeated click must not end the approval of the attempt already in flight.
-                return Ok(());
-            }
-            let result = async {
-                inner.set_pairing(&path, true);
-                let paired = call_no_args(&conn, &path, DEVICE_IFACE, "Pair").await;
-                inner.set_pairing(&path, false);
-                if let Err(err) = paired
-                    && !is_already_exists_error(&err)
-                {
-                    return Err(BackendError::Dbus(err.to_string()));
-                }
-                set_property(&conn, &path, DEVICE_IFACE, "Trusted", Variant::from(true)).await?;
-                call_no_args(&conn, &path, DEVICE_IFACE, "Connect")
-                    .await
-                    .map_err(|err| BackendError::Dbus(err.to_string()))?;
-                Ok(())
-            }
-            .await;
-            inner.set_connecting(&path, false);
-
-            match result {
-                Ok(()) => {
-                    inner.clear_error();
-                    Ok(())
-                }
-                Err(err) => Err(inner.record_error(err)),
-            }
-        })
+/// Replaces the codes BlueZ uses for the most common connection problems with plain words.
+fn explain_connect_error(err: BackendError) -> BackendError {
+    let reason = err.reason().to_ascii_lowercase();
+    if reason.contains("page-timeout") || reason == "host is down" {
+        BackendError::Failed("It did not answer. Is it on and nearby?".into())
+    } else if reason.contains("profile-unavailable") {
+        BackendError::Failed("Nothing on this computer can use it right now".into())
+    } else {
+        err
     }
 }
 
@@ -1017,40 +744,46 @@ impl BluetoothBackend for BluezBackend {
 mod tests {
     use super::*;
 
-    fn make_device(
-        path: &str,
-        name: &str,
-        paired: bool,
-        connected: bool,
-        rssi: Option<i16>,
-    ) -> BluetoothDevice {
-        BluetoothDevice {
-            path: path.into(),
-            address: "00:11:22:33:44:55".into(),
-            name: name.into(),
-            icon: None,
-            paired,
-            connected,
-            connecting: false,
-            battery_percent: None,
-            rssi,
-        }
+    const ADAPTER: &str = "/org/bluez/hci0";
+
+    fn props<const N: usize>(values: [(&str, Variant<'_>); N]) -> Properties {
+        values
+            .into_iter()
+            .map(|(name, value)| (name.to_owned(), value.try_into_owned().unwrap()))
+            .collect()
     }
 
-    fn prop_str(s: &str) -> OwnedVariant {
-        Variant::from(s).try_to_owned().expect("owned string value")
+    fn cache_with_adapter() -> BluezCache {
+        let mut cache = BluezCache::default();
+        let adapter = props([
+            ("Powered", Variant::from(true)),
+            ("Discovering", Variant::from(false)),
+        ]);
+        cache.apply_interface_props(ADAPTER, ADAPTER_IFACE, &adapter);
+        cache
     }
 
-    fn prop_bool(b: bool) -> OwnedVariant {
-        Variant::from(b).try_to_owned().expect("owned bool value")
+    fn device_path(name: &str) -> String {
+        format!("{ADAPTER}/{name}")
     }
 
-    fn prop_i16(n: i16) -> OwnedVariant {
-        Variant::from(n).try_to_owned().expect("owned i16 value")
+    fn add_device(cache: &mut BluezCache, name: &str, paired: bool, connected: bool) {
+        let device = props([
+            ("Address", Variant::from("00:11:22:33:44:55")),
+            ("Alias", Variant::from(name)),
+            ("Paired", Variant::from(paired)),
+            ("Connected", Variant::from(connected)),
+        ]);
+        cache.apply_interface_props(&device_path(name), DEVICE_IFACE, &device);
     }
 
-    fn prop_u8(n: u8) -> OwnedVariant {
-        Variant::from(n).try_to_owned().expect("owned u8 value")
+    fn set_rssi(cache: &mut BluezCache, name: &str, rssi: i16) {
+        let changed = props([("RSSI", Variant::from(rssi))]);
+        cache.apply_properties_changed(&device_path(name), DEVICE_IFACE, &changed, &[]);
+    }
+
+    fn names(devices: &[BluetoothDevice]) -> Vec<&str> {
+        devices.iter().map(|device| device.name.as_str()).collect()
     }
 
     #[test]
@@ -1067,154 +800,96 @@ mod tests {
     }
 
     #[test]
-    fn partition_devices_sorts_connected_paired_first_then_name() {
-        let devices = vec![
-            make_device("/dev/z", "Zebra Buds", true, false, None),
-            make_device("/dev/b", "beta headphones", true, true, None),
-            make_device("/dev/a", "Alpha Mouse", true, false, None),
-            make_device("/dev/c", "AirPods Pro", true, true, None),
-        ];
-
-        let (paired, discovered) = partition_devices(devices);
-        assert!(discovered.is_empty());
-        let names: Vec<&str> = paired.iter().map(|d| d.name.as_str()).collect();
-        assert_eq!(
-            names,
-            vec![
-                "AirPods Pro",
-                "beta headphones",
-                "Alpha Mouse",
-                "Zebra Buds"
-            ]
-        );
-    }
-
-    #[test]
-    fn partition_devices_filters_mac_spam_and_sorts_discovered_by_rssi() {
-        let devices = vec![
-            make_device("/dev/spam1", "AA:BB:CC:DD:EE:FF", false, false, Some(-30)),
-            make_device("/dev/spam2", "11-22-33-44-55-66", false, false, Some(-35)),
-            make_device("/dev/empty", "   ", false, false, Some(-25)),
-            make_device("/dev/weak", "WH-1000XM5", false, false, Some(-80)),
-            make_device("/dev/strong", "Keychron K3", false, false, Some(-45)),
-            make_device("/dev/none_b", "Zeta Speaker", false, false, None),
-            make_device("/dev/none_a", "alpha speaker", false, false, None),
-            make_device("/dev/tie", "Bose QC45", false, false, Some(-45)),
-        ];
-
-        let (paired, discovered) = partition_devices(devices);
-        assert!(paired.is_empty());
-        let names: Vec<&str> = discovered.iter().map(|d| d.name.as_str()).collect();
-        assert_eq!(
-            names,
-            vec![
-                "Bose QC45",
-                "Keychron K3",
-                "WH-1000XM5",
-                "alpha speaker",
-                "Zeta Speaker",
-            ]
-        );
-    }
-
-    #[test]
-    fn cache_attaches_and_updates_battery_percentage_on_matching_device() {
-        let mut cache = BluezCache::default();
-        assert!(!cache.snapshot().available);
-
-        let mut adapter_ifaces = InterfaceMap::new();
-        let mut adapter_props = PropertyMap::new();
-        adapter_props.insert("Powered".into(), prop_bool(true));
-        adapter_props.insert("Discovering".into(), prop_bool(false));
-        adapter_ifaces.insert(ADAPTER_IFACE.into(), adapter_props);
-        cache.apply_interfaces_added("/org/bluez/hci0", &adapter_ifaces);
-
-        let dev_path = "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF";
-        let mut dev_ifaces = InterfaceMap::new();
-        let mut dev_props = PropertyMap::new();
-        dev_props.insert("Address".into(), prop_str("AA:BB:CC:DD:EE:FF"));
-        dev_props.insert("Name".into(), prop_str("AirPods Pro"));
-        dev_props.insert("Alias".into(), prop_str("AA-BB-CC-DD-EE-FF"));
-        dev_props.insert("Icon".into(), prop_str("audio-headphones"));
-        dev_props.insert("Paired".into(), prop_bool(true));
-        dev_props.insert("Connected".into(), prop_bool(true));
-        dev_ifaces.insert(DEVICE_IFACE.into(), dev_props);
-
-        let mut batt_props = PropertyMap::new();
-        batt_props.insert("Percentage".into(), prop_u8(84));
-        dev_ifaces.insert(BATTERY_IFACE.into(), batt_props);
-        cache.apply_interfaces_added(dev_path, &dev_ifaces);
-
-        // Second device on another path without Battery1 must remain `None`.
-        let other_path = "/org/bluez/hci0/dev_11_22_33_44_55_66";
-        let mut other_ifaces = InterfaceMap::new();
-        let mut other_props = PropertyMap::new();
-        other_props.insert("Address".into(), prop_str("11:22:33:44:55:66"));
-        other_props.insert("Alias".into(), prop_str("MX Master 3S"));
-        other_props.insert("Paired".into(), prop_bool(true));
-        other_props.insert("Connected".into(), prop_bool(false));
-        other_ifaces.insert(DEVICE_IFACE.into(), other_props);
-        cache.apply_interfaces_added(other_path, &other_ifaces);
-
-        // Discovered spam device with only MAC alias should be omitted from `discovered`.
-        let spam_path = "/org/bluez/hci0/dev_DE_AD_BE_EF_00_01";
-        let mut spam_ifaces = InterfaceMap::new();
-        let mut spam_props = PropertyMap::new();
-        spam_props.insert("Address".into(), prop_str("DE:AD:BE:EF:00:01"));
-        spam_props.insert("Alias".into(), prop_str("DE-AD-BE-EF-00-01"));
-        spam_props.insert("Paired".into(), prop_bool(false));
-        spam_props.insert("RSSI".into(), prop_i16(-40));
-        spam_ifaces.insert(DEVICE_IFACE.into(), spam_props);
-        cache.apply_interfaces_added(spam_path, &spam_ifaces);
+    fn paired_devices_list_connected_ones_first_then_by_name() {
+        let mut cache = cache_with_adapter();
+        add_device(&mut cache, "Zebra", true, false);
+        add_device(&mut cache, "beta", true, true);
+        add_device(&mut cache, "Alpha", true, false);
+        add_device(&mut cache, "AirPods", true, true);
 
         let state = cache.snapshot();
-        assert!(state.available);
-        assert!(state.powered);
-        assert!(!state.discovering);
-        assert_eq!(state.paired.len(), 2);
+        assert!(state.available && state.powered && !state.discovering);
         assert!(state.discovered.is_empty());
-
-        let airpods = &state.paired[0];
-        assert_eq!(airpods.path, dev_path);
-        assert_eq!(airpods.name, "AirPods Pro");
-        assert_eq!(airpods.battery_percent, Some(84));
-        assert_eq!(state.paired[1].battery_percent, None);
-
-        // Update Battery1 via PropertiesChanged.
-        let mut changed = PropertyMap::new();
-        changed.insert("Percentage".into(), prop_u8(62));
-        cache.apply_properties_changed(dev_path, BATTERY_IFACE, &changed, &[]);
-        assert_eq!(cache.snapshot().paired[0].battery_percent, Some(62));
-
-        // Remove Battery1 interface cleanly without removing Device1.
-        cache.apply_interfaces_removed(dev_path, &[BATTERY_IFACE.into()]);
-        let after_remove = cache.snapshot();
-        assert_eq!(after_remove.paired.len(), 2);
-        assert_eq!(after_remove.paired[0].battery_percent, None);
+        assert_eq!(names(&state.paired), ["AirPods", "beta", "Alpha", "Zebra"]);
     }
 
     #[test]
-    fn discovery_errors_ignored_only_for_idempotent_states() {
-        assert!(is_ignorable_discovery_error(
-            true,
-            "org.bluez.Error.InProgress",
-            "Operation already in progress"
-        ));
-        assert!(!is_ignorable_discovery_error(
-            true,
-            "org.bluez.Error.NotReady",
-            "Resource Not Ready"
-        ));
-        assert!(is_ignorable_discovery_error(
-            false,
-            "org.bluez.Error.Failed",
-            "No discovery started"
-        ));
-        assert!(!is_ignorable_discovery_error(
-            false,
-            "org.bluez.Error.NotReady",
-            "Resource Not Ready"
-        ));
+    fn discovered_devices_keep_their_place_until_the_next_scan() {
+        let mut cache = cache_with_adapter();
+        add_device(&mut cache, "Weak", false, false);
+        set_rssi(&mut cache, "Weak", -80);
+        add_device(&mut cache, "Strong", false, false);
+        set_rssi(&mut cache, "Strong", -45);
+        add_device(&mut cache, "Unknown", false, false);
+        // Only an address for a name.
+        let nameless = props([("Address", Variant::from("DE:AD:BE:EF:00:01"))]);
+        cache.apply_interface_props(&device_path("nameless"), DEVICE_IFACE, &nameless);
+        assert_eq!(
+            names(&cache.snapshot().discovered),
+            ["Strong", "Weak", "Unknown"]
+        );
+
+        // New signal levels and new devices do not move the rows that are already there.
+        set_rssi(&mut cache, "Weak", -20);
+        add_device(&mut cache, "New", false, false);
+        set_rssi(&mut cache, "New", -10);
+        assert_eq!(
+            names(&cache.snapshot().discovered),
+            ["Strong", "Weak", "Unknown", "New"]
+        );
+
+        // A device leaves when it is gone or paired.
+        cache.apply_interfaces_removed(&device_path("Unknown"), &[DEVICE_IFACE.into()]);
+        add_device(&mut cache, "Weak", true, false);
+        assert_eq!(names(&cache.snapshot().discovered), ["Strong", "New"]);
+
+        let scanning = props([("Discovering", Variant::from(true))]);
+        cache.apply_properties_changed(ADAPTER, ADAPTER_IFACE, &scanning, &[]);
+        assert_eq!(names(&cache.snapshot().discovered), ["New", "Strong"]);
+    }
+
+    #[test]
+    fn signal_levels_alone_do_not_change_the_state() {
+        let mut cache = cache_with_adapter();
+        add_device(&mut cache, "Speaker", false, false);
+        assert!(cache.take_changed_snapshot().is_some());
+        set_rssi(&mut cache, "Speaker", -50);
+        assert_eq!(cache.take_changed_snapshot(), None);
+    }
+
+    #[test]
+    fn battery_level_follows_the_device_it_belongs_to() {
+        let mut cache = BluezCache::default();
+        assert!(!cache.snapshot().available);
+        cache = cache_with_adapter();
+        add_device(&mut cache, "AirPods", true, true);
+        add_device(&mut cache, "Mouse", true, false);
+        let airpods = device_path("AirPods");
+        let batteries = |cache: &mut BluezCache| -> Vec<Option<u8>> {
+            let state = cache.snapshot();
+            state.paired.iter().map(|dev| dev.battery_percent).collect()
+        };
+
+        let level = |percent: u8| props([("Percentage", Variant::from(percent))]);
+        cache.apply_interface_props(&airpods, BATTERY_IFACE, &level(84));
+        assert_eq!(batteries(&mut cache), [Some(84), None]);
+        cache.apply_properties_changed(&airpods, BATTERY_IFACE, &level(62), &[]);
+        assert_eq!(batteries(&mut cache), [Some(62), None]);
+        cache.apply_interfaces_removed(&airpods, &[BATTERY_IFACE.into()]);
+        assert_eq!(batteries(&mut cache), [None, None]);
+    }
+
+    #[test]
+    fn discovery_errors_are_ignored_when_there_is_nothing_to_do() {
+        let ignored = is_ignorable_discovery_reply;
+        let in_progress = "org.bluez.Error.InProgress";
+        let not_ready = "org.bluez.Error.NotReady";
+        let failed = "org.bluez.Error.Failed";
+        assert!(ignored(true, in_progress, "Operation already in progress"));
+        assert!(!ignored(true, not_ready, "Resource Not Ready"));
+        assert!(ignored(false, failed, "No discovery started"));
+        assert!(ignored(false, not_ready, "Resource Not Ready"));
+        assert!(!ignored(false, failed, "Something else"));
     }
 
     #[test]
@@ -1226,11 +901,11 @@ mod tests {
             ("/dev/trusted", true, true),
             ("/dev/untrusted", true, false),
         ] {
-            let props = HashMap::from([
-                ("Paired".to_string(), prop_bool(paired)),
-                ("Trusted".to_string(), prop_bool(trusted)),
+            let device = props([
+                ("Paired", Variant::from(paired)),
+                ("Trusted", Variant::from(trusted)),
             ]);
-            cache.apply_interface_props(path, DEVICE_IFACE, &props);
+            cache.apply_interface_props(path, DEVICE_IFACE, &device);
         }
 
         cache.pairing.insert("/dev/picked".into());
