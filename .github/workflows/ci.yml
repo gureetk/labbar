@@ -4,42 +4,75 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    - cron: "0 6 * * 1" # Security advisories appear without any change here.
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
 
+# Actions are pinned to a commit, because a tag can be moved to other code later.
 jobs:
   check:
-    name: Format, Clippy, Test & Dependency Audit
+    name: Format, Clippy, Test & Dependency Guard
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
+          toolchain: stable
           components: rustfmt, clippy
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Check formatting
         run: cargo fmt --all -- --check
 
       - name: Clippy (default / Alpine iwd)
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
 
       - name: Clippy (fedora-test shim)
-        run: cargo clippy --all-targets --features fedora-test -- -D warnings
+        run: cargo clippy --locked --all-targets --features fedora-test -- -D warnings
 
       - name: Test (default)
-        run: cargo test --all-targets
+        run: cargo test --locked --all-targets
 
       - name: Test (fedora-test)
-        run: cargo test --all-targets --features fedora-test
+        run: cargo test --locked --all-targets --features fedora-test
 
-      - name: Audit Cargo.lock for forbidden GPU/toolkit/runtime crates
+      - name: Check Cargo.lock for forbidden GPU/toolkit/runtime crates
         run: |
           if grep -E '^name = "(wgpu|egui|iced|slint|gtk4|ash|glow|calloop|async-io|xkbcommon)"' Cargo.lock; then
             echo "ERROR: Forbidden GPU, heavy GUI toolkit, or multi-thread runtime crate detected in Cargo.lock!"
             exit 1
           fi
           echo "OK: Cargo.lock is strictly CPU-rendered and single-thread compliant."
+
+  minimum-rust:
+    name: Minimum Rust version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: "1.89" # Same as `rust-version` in Cargo.toml.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo check --locked
+      - run: cargo check --locked --features fedora-test
+
+  advisories:
+    name: Security advisories
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-targets: false
+      - run: cargo install cargo-audit --locked
+      - run: cargo audit
