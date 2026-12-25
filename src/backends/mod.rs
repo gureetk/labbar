@@ -1,6 +1,7 @@
 pub mod audio;
 pub mod bluez;
 pub mod logind;
+pub mod notifications;
 pub mod sysfs;
 pub mod wifi_iwd;
 #[cfg(feature = "fedora-test")]
@@ -11,6 +12,8 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use tokio::sync::{mpsc, oneshot};
+
+pub use notifications::Notification;
 
 /// Boxed `Send` future alias used by backend traits so implementations can be swapped
 /// dynamically (e.g., `wifi_iwd` vs temporary `#[cfg(feature = "fedora-test")] wifi_nm`).
@@ -42,6 +45,8 @@ pub enum BackendEvent {
     DisplayBrightnessUpdated(Option<BrightnessState>),
     KbdBrightnessUpdated(Option<BrightnessState>),
     DndUpdated(bool),
+    /// Recent notifications, newest first, or `None` when they could not be read.
+    NotificationsUpdated(Option<Vec<Notification>>),
     /// Emitted by Wi-Fi backends when an unknown secured SSID needs a passphrase via `fuzzel`.
     /// The main loop MUST dismiss any active `xdg_popup` before spawning `fuzzel`.
     RequestFuzzelPassword {

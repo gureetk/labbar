@@ -27,7 +27,6 @@ const ICON_BLUETOOTH: &str = "\u{f294}"; // fa-bluetooth-b (FA6 Brands)
 const ICON_VOLUME_MUTE: &str = "\u{f6a9}"; // fa-volume-xmark
 const ICON_VOLUME_LOW: &str = "\u{f027}"; // fa-volume-low
 const ICON_VOLUME_HIGH: &str = "\u{f028}"; // fa-volume-high
-const ICON_BRIGHTNESS: &str = "\u{f185}"; // fa-sun
 const ICON_BATTERY_EMPTY: &str = "\u{f244}"; // fa-battery-empty
 const ICON_BATTERY_QUARTER: &str = "\u{f243}"; // fa-battery-quarter
 const ICON_BATTERY_HALF: &str = "\u{f242}"; // fa-battery-half
@@ -512,16 +511,11 @@ pub fn render_bar(
     };
     let (volume_icon, volume_color) =
         volume_visual(state.audio.sink_volume, state.audio.sink_muted, colors);
-    let brightness_color = if state.display_brightness.is_some() {
-        colors.fg_color()
-    } else {
-        colors.muted_color()
-    };
     let (battery_icon, battery_color, battery_label) =
         battery_visual(state.battery.as_ref(), colors);
 
     let item_pad = bar.cluster_item_padding_x as f32;
-    let cluster_items: [(&str, &str, RgbaColor, Option<&str>, BarHitTarget); 5] = [
+    let cluster_items: [(&str, &str, RgbaColor, Option<&str>, BarHitTarget); 4] = [
         (
             ICON_WIFI,
             &font.icon_family,
@@ -542,13 +536,6 @@ pub fn render_bar(
             volume_color,
             None,
             BarHitTarget::Volume,
-        ),
-        (
-            ICON_BRIGHTNESS,
-            &font.icon_family,
-            brightness_color,
-            None,
-            BarHitTarget::Brightness,
         ),
         (
             battery_icon,
@@ -694,12 +681,11 @@ mod tests {
         // DND is hidden when inactive
         assert!(!layout.regions.iter().any(|(_, t)| *t == BarHitTarget::Dnd));
 
-        // All 5 right-cluster targets exist left-to-right before Sliders pill
+        // All 4 right-cluster targets exist left-to-right before Sliders pill
         let ordered = [
             BarHitTarget::Wifi,
             BarHitTarget::Bluetooth,
             BarHitTarget::Volume,
-            BarHitTarget::Brightness,
             BarHitTarget::Battery,
             BarHitTarget::ControlCenter,
         ];

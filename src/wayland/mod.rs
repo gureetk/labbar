@@ -412,7 +412,8 @@ impl WaylandState {
                         self.pending_actions
                             .push(UiAction::AudioAdjustSinkVolume(steps * 0.05));
                     }
-                    BarHitTarget::Brightness => {
+                    // Both open the popover with the brightness slider.
+                    BarHitTarget::Battery | BarHitTarget::ControlCenter => {
                         self.pending_actions
                             .push(UiAction::AdjustDisplayBrightness(steps * 0.05));
                     }
@@ -436,6 +437,13 @@ impl WaylandState {
                 self.pending_actions.push(UiAction::CloseToplevel(id));
             }
             (BarHitTarget::Clock, BTN_LEFT) => {
+                self.pending_actions.push(UiAction::TogglePopup {
+                    kind: PopupKind::Calendar,
+                    anchor_rect: rect,
+                    serial,
+                });
+            }
+            (BarHitTarget::Clock, BTN_RIGHT) => {
                 self.pending_actions.push(UiAction::SpawnNotifications);
             }
             (BarHitTarget::Dnd, BTN_LEFT) => {
@@ -473,10 +481,7 @@ impl WaylandState {
             (BarHitTarget::Volume, BTN_RIGHT) => {
                 self.pending_actions.push(UiAction::AudioToggleSinkMute);
             }
-            (
-                BarHitTarget::Brightness | BarHitTarget::Battery | BarHitTarget::ControlCenter,
-                BTN_LEFT,
-            ) => {
+            (BarHitTarget::Battery | BarHitTarget::ControlCenter, BTN_LEFT) => {
                 self.pending_actions.push(UiAction::TogglePopup {
                     kind: PopupKind::ControlCenter,
                     anchor_rect: rect,
@@ -1088,12 +1093,12 @@ mod tests {
         let mut scroll = ScrollAccumulator::default();
         assert_eq!(scroll.push(BarHitTarget::Volume, axis(19.0, 0)), 0.0);
         assert_eq!(scroll.push(BarHitTarget::Volume, axis(-19.0, 0)), 0.0);
-        assert_eq!(scroll.push(BarHitTarget::Brightness, axis(-19.0, 0)), 0.0);
+        assert_eq!(scroll.push(BarHitTarget::Battery, axis(-19.0, 0)), 0.0);
         let stop = AxisScroll {
             stop: true,
             ..AxisScroll::default()
         };
-        assert_eq!(scroll.push(BarHitTarget::Brightness, stop), 0.0);
-        assert_eq!(scroll.push(BarHitTarget::Brightness, axis(-19.0, 0)), 0.0);
+        assert_eq!(scroll.push(BarHitTarget::Battery, stop), 0.0);
+        assert_eq!(scroll.push(BarHitTarget::Battery, axis(-19.0, 0)), 0.0);
     }
 }

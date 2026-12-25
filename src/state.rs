@@ -1,8 +1,10 @@
 use std::time::Duration;
 
-use chrono::{DateTime, Local, Timelike};
+use chrono::{DateTime, Local, NaiveDate, Timelike};
 
-use crate::backends::{AudioState, BatteryState, BluetoothState, BrightnessState, WifiState};
+use crate::backends::{
+    AudioState, BatteryState, BluetoothState, BrightnessState, Notification, WifiState,
+};
 use crate::theme::Theme;
 
 /// Logical pixel rectangle used for layout, hit-testing, and `xdg_positioner` anchors.
@@ -67,6 +69,7 @@ pub enum PopupKind {
     Bluetooth,
     Audio,
     ControlCenter,
+    Calendar,
 }
 
 /// Interactive hit targets rendered on the top bar.
@@ -80,7 +83,6 @@ pub enum BarHitTarget {
     Wifi,
     Bluetooth,
     Volume,
-    Brightness,
     Battery,
     ControlCenter,
 }
@@ -103,6 +105,7 @@ pub enum UiAction {
         dismiss_popup: bool,
     },
     ToggleDnd,
+    RefreshNotifications,
     ActivateWorkspace(u32),
     ToggleToplevel(u32),
     CloseToplevel(u32),
@@ -171,7 +174,11 @@ pub enum UiAction {
 pub struct AppState {
     pub theme: Theme,
     pub clock_text: String,
+    pub today: NaiveDate,
     pub dnd_active: bool,
+    /// Recent notifications, newest first, as of the last time the calendar popover opened.
+    /// `None` when they could not be read.
+    pub notifications: Option<Vec<Notification>>,
     pub workspaces: Vec<WorkspaceInfo>,
     pub toplevels: Vec<ToplevelInfo>,
     pub wifi: WifiState,
@@ -192,7 +199,9 @@ impl AppState {
         Self {
             theme,
             clock_text: format_clock(&now),
+            today: now.date_naive(),
             dnd_active: false,
+            notifications: Some(Vec::new()),
             workspaces: Vec::new(),
             toplevels: Vec::new(),
             wifi: WifiState::default(),
@@ -210,7 +219,13 @@ impl AppState {
     }
 
     /// Updates `clock_text` if the minute string changed and marks `bar_dirty` strictly on diff.
+    /// An open calendar also moves on to the new day.
     pub fn update_clock(&mut self, now: DateTime<Local>) -> bool {
+        let today = now.date_naive();
+        if today != self.today {
+            self.today = today;
+            self.mark_popup_dirty_if_open(PopupKind::Calendar);
+        }
         let next = format_clock(&now);
         if next != self.clock_text {
             self.clock_text = next;
@@ -273,6 +288,20 @@ mod tests {
             .with_ymd_and_hms(2026, 12, 20, 16, 40, 0)
             .unwrap();
         assert_eq!(format_clock(&pm), "Sun Dec 20  4:40 PM");
+    }
+
+    #[test]
+    fn new_day_redraws_an_open_calendar() {
+        let before = Local.with_ymd_and_hms(2026, 12, 31, 23, 59, 0).unwrap();
+        let after = Local.with_ymd_and_hms(2027, 1, 1, 0, 0, 0).unwrap();
+        let mut state = AppState::new(Theme::default(), before);
+        state.active_popup = Some(PopupKind::Calendar);
+
+        state.update_clock(before);
+        assert!(!state.popup_dirty);
+        state.update_clock(after);
+        assert!(state.popup_dirty);
+        assert_eq!(state.today, NaiveDate::from_ymd_opt(2027, 1, 1).unwrap());
     }
 
     #[test]
