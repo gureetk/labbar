@@ -1,15 +1,17 @@
-//! Recent notifications, read from `mako` over the session bus.
+//! Desktop notifications: lists the recent ones from `mako`, and sends labbar's own.
 //!
-//! Nothing stays connected: the list is only read when the calendar popover opens.
+//! Nothing stays connected to the session bus in between.
 
 use std::collections::HashMap;
 
 use zbus::proxy::{CacheProperties, MethodFlags};
-use zbus::zvariant::OwnedValue;
+use zbus::{Connection, OwnedVariant, Variant};
 
 use super::BackendError;
+use super::dbus::is_not_running;
 
-const MAKO_SERVICE: &str = "org.freedesktop.Notifications";
+/// Service and interface that every notification daemon has, mako included.
+const NOTIFICATIONS: &str = "org.freedesktop.Notifications";
 const MAKO_PATH: &str = "/fr/emersion/Mako";
 const MAKO_INTERFACE: &str = "fr.emersion.Mako";
 
@@ -31,52 +33,73 @@ pub struct Notification {
     pub critical: bool,
 }
 
-type RawNotification = HashMap<String, OwnedValue>;
+type RawNotification = HashMap<String, OwnedVariant>;
 
 /// Lists the notifications on screen and in mako's history, newest first.
 ///
 /// mako's `max-history` setting limits how many there are (5 by default).
 pub async fn recent() -> Result<Vec<Notification>, BackendError> {
-    let conn = zbus::Connection::session().await.map_err(dbus_error)?;
+    let conn = Connection::session().await?;
     let proxy: zbus::Proxy<'_> = zbus::proxy::Builder::new(&conn)
-        .destination(MAKO_SERVICE)
-        .and_then(|b| b.path(MAKO_PATH))
-        .and_then(|b| b.interface(MAKO_INTERFACE))
-        .map_err(dbus_error)?
+        .destination(NOTIFICATIONS)
+        .path(MAKO_PATH)
+        .interface(MAKO_INTERFACE)
         .cache_properties(CacheProperties::No)
         .build()
-        .await
-        .map_err(dbus_error)?;
+        .await?;
 
     let mut raw = list(&proxy, "ListNotifications").await?;
     raw.extend(list(&proxy, "ListHistory").await?);
     Ok(newest_first(&raw))
 }
 
+/// Shows a notification from labbar.
+pub async fn send(summary: &str, body: &str) -> Result<(), BackendError> {
+    let (replaces, icon, expire_timeout) = (0_u32, "", -1_i32);
+    let actions: &[&str] = &[];
+    let hints: HashMap<&str, Variant<'_>> = HashMap::new();
+    Connection::session()
+        .await?
+        .call_method(
+            Some(NOTIFICATIONS),
+            "/org/freedesktop/Notifications",
+            Some(NOTIFICATIONS),
+            "Notify",
+            &(
+                "labbar",
+                replaces,
+                icon,
+                summary,
+                escape_markup(body),
+                actions,
+                hints,
+                expire_timeout,
+            ),
+        )
+        .await?;
+    Ok(())
+}
+
+/// Keeps characters that mean something in a notification body from being read as markup.
+fn escape_markup(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
 async fn list(
     proxy: &zbus::Proxy<'_>,
     method: &'static str,
 ) -> Result<Vec<RawNotification>, BackendError> {
-    // Without `NoAutoStart`, D-Bus would launch mako just to answer that there is nothing to list.
+    // Without `NO_AUTO_START`, D-Bus would launch mako just to answer that there is nothing to list.
     match proxy
-        .call_with_flags(method, MethodFlags::NoAutoStart.into(), &())
+        .call_with_flags(method, MethodFlags::NO_AUTO_START, &())
         .await
     {
         Ok(reply) => Ok(reply.unwrap_or_default()),
         Err(err) if is_not_running(&err) => Ok(Vec::new()),
-        Err(err) => Err(dbus_error(err)),
+        Err(err) => Err(err.into()),
     }
-}
-
-fn is_not_running(err: &zbus::Error) -> bool {
-    matches!(err, zbus::Error::MethodError(name, ..) if matches!(
-        name.as_str(),
-        "org.freedesktop.DBus.Error.NameHasNoOwner" | "org.freedesktop.DBus.Error.ServiceUnknown"
-    ))
-}
-
-fn dbus_error(err: zbus::Error) -> BackendError {
-    BackendError::Dbus(err.to_string())
 }
 
 /// mako numbers notifications as they arrive, so the highest id is the newest.
@@ -214,17 +237,17 @@ fn entity(text: &str) -> Option<(char, usize)> {
 
 #[cfg(test)]
 mod tests {
-    use zbus::zvariant::Value;
+    use zbus::Variant;
 
     use super::*;
 
     fn raw(id: u32, app: &str, summary: &str, body: &str, urgency: u8) -> RawNotification {
         [
-            ("id", Value::from(id)),
-            ("app-name", Value::from(app)),
-            ("summary", Value::from(summary)),
-            ("body", Value::from(body)),
-            ("urgency", Value::from(urgency)),
+            ("id", Variant::from(id)),
+            ("app-name", Variant::from(app)),
+            ("summary", Variant::from(summary)),
+            ("body", Variant::from(body)),
+            ("urgency", Variant::from(urgency)),
         ]
         .into_iter()
         .map(|(key, value)| (key.to_owned(), value.try_into().unwrap()))
@@ -258,7 +281,7 @@ mod tests {
         let mut fields = raw(1, "app", "Title", "Body", 1);
         fields.insert(
             "urgency".to_owned(),
-            Value::from("high").try_into().unwrap(),
+            Variant::from("high").try_into().unwrap(),
         );
         fields.remove("body");
         let item = parse(&fields).unwrap();
@@ -279,6 +302,7 @@ mod tests {
             ("日本 <u>語</u>", "日本 語"),
         ] {
             assert_eq!(strip_markup(markup), plain, "{markup}");
+            assert_eq!(strip_markup(&escape_markup(markup)), markup);
         }
     }
 

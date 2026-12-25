@@ -11,7 +11,7 @@ A minimal, strictly CPU-rendered (`wl_shm`) Wayland top bar and integrated `xdg_
 ## Why `labbar`?
 
 - **Strictly CPU-Rendered (`wl_shm`):** Uses `tiny-skia`, `cosmic-text`, and `resvg` — zero OpenGL/Vulkan/Mesa/AGX contexts, zero GTK/Cairo/Pango, zero `libxkbcommon`. The stripped release binary links only `libc`, `libm`, and `libgcc_s`.
-- **0% Idle CPU:** Single-threaded `tokio` (`current_thread`) event loop sleeping on `epoll`. No 60 Hz `wl_surface::frame` loops, no 1-second clock polling (wakes strictly on minute boundaries), and strict hover/state diffing before every redraw.
+- **0% Idle CPU:** Single-threaded `tokio` (`current_thread`) event loop sleeping on `epoll`. No 60 Hz `wl_surface::frame` loops, no 1-second clock polling (wakes strictly on minute boundaries, or when the clock is set), and strict hover/state diffing before every redraw.
 - **Zero-Idle Popup RAM:** Every popover (`xdg_popup`) owns its own dedicated `wl_shm` `SlotPool` that is unmapped and destroyed the instant the popover closes.
 - **Direct Hardware & System Integration:** Reads `/sys/class/power_supply/*` (x86 `energy_now`/`power_now` and Apple Silicon `macsmc-battery` `charge_now`/`current_now`/`voltage_now`) and backlights directly with `NETLINK_KOBJECT_UEVENT` plug/unplug events — zero `upower` dependency.
 
@@ -40,17 +40,19 @@ Floating translucent dark pills (`#16161e` @ 92% opacity, `10px` radius) with co
 
 All popovers anchor natively to the clicked bar widget, grab focus so clicking outside or pressing `Esc` closes them immediately, and resize dynamically up to `420px` logical height with clipped internal scrolling:
 
-- **Wi-Fi (`net.connman.iwd`):** Power toggle pill, scan trigger, 4-tier signal bars, lock & connected indicators, and automatic popup dismissal before spawning `fuzzel --dmenu --password` for unknown secured networks. *(Temporary `NetworkManager` shim available behind `--features fedora-test`.)*
-- **Bluetooth (`org.bluez`):** Power & scan toggles (automatically calls `StopDiscovery` on close to prevent background radio drain), paired devices with live `Battery1` percentages, and one-click pair + connect for discovered devices (with built-in `NoInputNoOutput` `Agent1`, which rejects pairing requests you didn't start).
+- **Wi-Fi (`net.connman.iwd`):** Power toggle pill, scan trigger, 4-tier signal bars, lock & connected indicators, and a `fuzzel --dmenu --password` prompt for new secured networks, which closes by itself if the Wi-Fi service stops waiting. Enterprise (802.1X) networks have to be set up outside `labbar` first. *(Temporary `NetworkManager` shim available behind `--features fedora-test`.)*
+- **Bluetooth (`org.bluez`):** Power & scan toggles (scanning stops on close or after 30 seconds to prevent background radio drain), paired devices with live `Battery1` percentages, and one-click pair + connect for discovered devices (with built-in `NoInputNoOutput` `Agent1`, which rejects pairing requests you didn't start).
 - **Audio (`wpctl`):** Smooth throttled coral drag sliders (<= 20 Hz + guaranteed final write on release), mute toggles, and selectable output sinks / input sources.
-- **Control Center (`sysfs` + `org.freedesktop.login1`):** Display & keyboard brightness drag sliders (auto-hidden if hardware lacks a backlight), direct-sysfs battery telemetry card (percentage, status badge, wattage, and ETA), a **Show apps** switch for the taskbar (**All desktops** or **This desktop**), and a 2×4 quick-action grid (**Do Not Disturb**, **Screenshot**, **Display Scale**, **Keybinds**, **Lock**, immediate **Suspend**, and two-step 3-second `"Confirm?"` guards on **Reboot** and **Power Off**).
+- **Control Center (`sysfs` + `org.freedesktop.login1`):** Display & keyboard brightness drag sliders (auto-hidden if hardware lacks a backlight; the display stays at 1% or more, because at 0 many panels turn black), direct-sysfs battery telemetry card (percentage, status badge, wattage, and ETA), a **Show apps** switch for the taskbar (**All desktops** or **This desktop**), and a 2×4 quick-action grid (**Do Not Disturb**, **Screenshot**, **Display Scale**, **Keybinds**, **Lock**, immediate **Suspend**, and two-step 3-second `"Confirm?"` guards on **Reboot** and **Power Off**).
 - **Calendar (`mako`):** Month view with today highlighted and buttons to browse months, above the recent notifications (newest first, including ones hidden by Do Not Disturb). The list is read from mako each time the popover opens. mako keeps 5 past notifications by default; set `max-history=20` in `~/.config/mako/config` for more.
+
+When something you asked for does not work, such as joining a network or pairing a device, the open popover says why. If it is closed, you get a desktop notification instead.
 
 ---
 
 ## Requirements
 
-- **Build:** Rust `1.86+` (`cargo`)
+- **Build:** Rust `1.89+` (`cargo`)
 - **Compositor:** `labwc` (or another `wlroots` compositor supporting `zwlr_layer_shell_v1`, `ext_workspace_v1`, and `zwlr_foreign_toplevel_manager_v1`)
 - **Fonts:** `Font Awesome 6 Free` (Solid) and `Font Awesome 6 Brands` for monochrome bar/popover icons (another installed major version, such as 7 on Alpine, is used if 6 is missing)
 - **System Services (all optional — missing daemons degrade gracefully):**
@@ -58,7 +60,7 @@ All popovers anchor natively to the clicked bar widget, grab focus so clicking o
   - `bluez` (Bluetooth)
   - `wireplumber` / `wpctl` (Audio)
   - `elogind` or `systemd-logind` (backlight writes & power actions)
-  - `fuzzel` (app launcher & Wi-Fi passphrase prompt) and `mako` with `makoctl` (recent notifications and Do Not Disturb state)
+  - `fuzzel` (app launcher & Wi-Fi passphrase prompt) and `mako` with `makoctl` (recent notifications, Do Not Disturb state, and `labbar`'s own error messages)
 
 ---
 
@@ -84,7 +86,7 @@ install -Dm755 target/release/labbar ~/.local/bin/labbar
 
 **No config file is required** — `labbar` ships with compiled-in defaults matching [`config/theme.toml`](config/theme.toml).
 
-To override any color, bar dimension, font family, or script path without recompiling, copy `config/theme.toml` to `~/.config/labbar/theme.toml` (partial configs are supported; omitted keys fall back to defaults):
+To override any color, bar dimension, font family, or script path without recompiling, copy `config/theme.toml` to `~/.config/labbar/theme.toml` (partial configs are supported; omitted keys fall back to defaults). A key that does not exist or a value that makes no sense is skipped, and a notification at startup lists what was skipped:
 
 ```bash
 mkdir -p ~/.config/labbar
@@ -154,3 +156,9 @@ strace -e trace=epoll_wait -p $PID
 ## Architecture
 
 See [SPEC.md](SPEC.md) for full protocol contracts, visual palette tokens, and CI dependency guardrails.
+
+---
+
+## License
+
+[MIT](LICENSE)

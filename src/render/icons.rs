@@ -296,11 +296,10 @@ fn resolve_desktop_icon_name(app_id: &str, app_dirs: &[PathBuf]) -> Option<Strin
             if let Some(icon) = read_desktop_entry(&dir.join(&exact_name)).and_then(|e| e.icon) {
                 return Some(icon);
             }
-            if check_lower {
-                if let Some(icon) = read_desktop_entry(&dir.join(&lower_name)).and_then(|e| e.icon)
-                {
-                    return Some(icon);
-                }
+            if check_lower
+                && let Some(icon) = read_desktop_entry(&dir.join(&lower_name)).and_then(|e| e.icon)
+            {
+                return Some(icon);
             }
         }
     }
@@ -328,10 +327,8 @@ fn resolve_desktop_icon_name(app_id: &str, app_dirs: &[PathBuf]) -> Option<Strin
                 .startup_wm_class
                 .as_deref()
                 .is_some_and(|wm| wm.to_lowercase() == app_id_lower);
-            if matches_wm_class {
-                if let Some(icon) = info.icon {
-                    return Some(icon);
-                }
+            if matches_wm_class && let Some(icon) = info.icon {
+                return Some(icon);
             }
         }
     }
@@ -400,7 +397,8 @@ fn rasterize_svg(data: &[u8], phys_px: u32) -> Option<Pixmap> {
         return None;
     }
     let options = resvg::usvg::Options::default();
-    let tree = match resvg::usvg::Tree::from_data(data, &options) {
+    let resolvers = resvg::usvg::Resolvers::default();
+    let tree = match resvg::usvg::Tree::from_data(data, &options, &resolvers) {
         Ok(tree) => tree,
         Err(err) => {
             log::debug!("failed to parse SVG icon: {err}");

@@ -1,45 +1,81 @@
 pub mod audio;
 pub mod bluez;
+mod dbus;
 pub mod logind;
 pub mod notifications;
 pub mod sysfs;
+#[cfg(not(feature = "fedora-test"))]
 pub mod wifi_iwd;
 #[cfg(feature = "fedora-test")]
 pub mod wifi_nm;
 
-use std::future::Future;
-use std::pin::Pin;
-use std::sync::Arc;
-
 use tokio::sync::{mpsc, oneshot};
 
+use audio::WpctlAudio;
+use bluez::Bluez;
+use dbus::SystemBus;
+use logind::Logind;
 pub use notifications::Notification;
+#[cfg(not(feature = "fedora-test"))]
+use wifi_iwd::IwdWifi as Wifi;
+#[cfg(feature = "fedora-test")]
+use wifi_nm::NmWifi as Wifi;
 
-/// Boxed `Send` future alias used by backend traits so implementations can be swapped
-/// dynamically (e.g., `wifi_iwd` vs temporary `#[cfg(feature = "fedora-test")] wifi_nm`).
-pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+use crate::state::clamp_unit;
 
 #[derive(Debug, thiserror::Error)]
 pub enum BackendError {
-    #[error("backend unavailable: {0}")]
+    /// A device or program that the action needs is missing. The text is written for the user.
+    #[error("{0}")]
     Unavailable(String),
+    /// The action was tried and did not work. The text is written for the user.
+    #[error("{0}")]
+    Failed(String),
     #[error("D-Bus error: {0}")]
-    Dbus(String),
+    Dbus(#[from] zbus::Error),
     #[error("command failed: {0}")]
     Command(String),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+    /// The user changed their mind, so there is nothing to report.
     #[error("operation canceled")]
     Canceled,
+}
+
+impl BackendError {
+    /// The reason in a few words, without technical prefixes.
+    pub fn reason(&self) -> String {
+        match self {
+            Self::Dbus(err) => dbus::describe(err),
+            Self::Command(text) => text.clone(),
+            Self::Io(err) => err.to_string(),
+            Self::Unavailable(_) | Self::Failed(_) | Self::Canceled => self.to_string(),
+        }
+    }
+}
+
+/// Which part of labbar a [`Failure`] belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailureArea {
+    Wifi,
+    Bluetooth,
+    System,
+}
+
+/// Something the user asked for that did not work.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failure {
+    pub area: FailureArea,
+    /// What did not work, such as "Could not connect to Cafe".
+    pub summary: String,
+    pub reason: String,
 }
 
 /// Asynchronous events pushed from system backends into the single-threaded event loop.
 #[derive(Debug)]
 pub enum BackendEvent {
     WifiUpdated(WifiState),
-    WifiError(String),
     BluetoothUpdated(BluetoothState),
-    BluetoothError(String),
     AudioUpdated(AudioState),
     BatteryUpdated(Option<BatteryState>),
     DisplayBrightnessUpdated(Option<BrightnessState>),
@@ -47,28 +83,26 @@ pub enum BackendEvent {
     DndUpdated(bool),
     /// Recent notifications, newest first, or `None` when they could not be read.
     NotificationsUpdated(Option<Vec<Notification>>),
-    /// Emitted by Wi-Fi backends when an unknown secured SSID needs a passphrase via `fuzzel`.
-    /// The main loop MUST dismiss any active `xdg_popup` before spawning `fuzzel`.
-    RequestFuzzelPassword {
+    Failed(Failure),
+    /// A new Wi-Fi network needs a password. The sender stops waiting by closing `reply`.
+    PasswordNeeded {
         ssid: String,
         reply: oneshot::Sender<Option<String>>,
     },
 }
 
-// ---------------------------------------------------------------------------
-// Wi-Fi Domain Models & Trait
-// ---------------------------------------------------------------------------
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WifiSecurity {
     Open,
+    /// WPA with a password.
     Psk,
+    /// 802.1X, which needs more than a password and so has to be set up outside labbar.
     Enterprise,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WifiNetwork {
-    /// Backend-specific identifier (e.g., `iwd` object path or NM SSID/AP key).
+    /// Backend-specific identifier (an `iwd` object path, or the SSID for NetworkManager).
     pub id: String,
     pub ssid: String,
     pub security: WifiSecurity,
@@ -78,40 +112,35 @@ pub struct WifiNetwork {
     pub known: bool,
 }
 
+/// Puts the connected network first, then the ones with the strongest signal.
+fn sort_networks(networks: &mut [WifiNetwork]) {
+    networks.sort_by(|a, b| {
+        b.connected
+            .cmp(&a.connected)
+            .then_with(|| b.signal.cmp(&a.signal))
+            .then_with(|| a.ssid.cmp(&b.ssid))
+    });
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WifiState {
     pub available: bool,
     pub powered: bool,
     pub scanning: bool,
     pub connected_ssid: Option<String>,
-    pub signal_strength: u8,
-    pub last_error: Option<String>,
     pub networks: Vec<WifiNetwork>,
 }
-
-pub trait WifiBackend: Send + Sync {
-    fn set_powered(&self, powered: bool) -> BoxFuture<'_, Result<(), BackendError>>;
-    fn scan(&self) -> BoxFuture<'_, Result<(), BackendError>>;
-    fn connect(&self, network_id: &str) -> BoxFuture<'_, Result<(), BackendError>>;
-    fn disconnect(&self) -> BoxFuture<'_, Result<(), BackendError>>;
-    fn refresh(&self) -> BoxFuture<'_, Result<(), BackendError>>;
-}
-
-// ---------------------------------------------------------------------------
-// Bluetooth Domain Models & Trait
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BluetoothDevice {
     pub path: String,
     pub address: String,
     pub name: String,
-    pub icon: Option<String>,
     pub paired: bool,
     pub connected: bool,
+    /// Whether labbar is pairing with the device or connecting to it right now.
     pub connecting: bool,
     pub battery_percent: Option<u8>,
-    pub rssi: Option<i16>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -119,22 +148,9 @@ pub struct BluetoothState {
     pub available: bool,
     pub powered: bool,
     pub discovering: bool,
-    pub last_error: Option<String>,
     pub paired: Vec<BluetoothDevice>,
     pub discovered: Vec<BluetoothDevice>,
 }
-
-pub trait BluetoothBackend: Send + Sync {
-    fn set_powered(&self, powered: bool) -> BoxFuture<'_, Result<(), BackendError>>;
-    fn set_discovery(&self, enabled: bool) -> BoxFuture<'_, Result<(), BackendError>>;
-    fn connect(&self, device_path: &str) -> BoxFuture<'_, Result<(), BackendError>>;
-    fn disconnect(&self, device_path: &str) -> BoxFuture<'_, Result<(), BackendError>>;
-    fn pair_and_connect(&self, device_path: &str) -> BoxFuture<'_, Result<(), BackendError>>;
-}
-
-// ---------------------------------------------------------------------------
-// Audio Domain Models & Trait (`wpctl` CLI wrapper in v1)
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioNode {
@@ -156,21 +172,6 @@ pub struct AudioState {
     pub sources: Vec<AudioNode>,
 }
 
-pub trait AudioBackend: Send + Sync {
-    fn refresh(&self) -> BoxFuture<'_, Result<AudioState, BackendError>>;
-    fn set_sink_volume(&self, volume: f32) -> BoxFuture<'_, Result<(), BackendError>>;
-    fn adjust_sink_volume(&self, delta: f32) -> BoxFuture<'_, Result<(), BackendError>>;
-    fn toggle_sink_mute(&self) -> BoxFuture<'_, Result<(), BackendError>>;
-    fn set_default_sink(&self, node_id: u32) -> BoxFuture<'_, Result<(), BackendError>>;
-    fn set_source_volume(&self, volume: f32) -> BoxFuture<'_, Result<(), BackendError>>;
-    fn toggle_source_mute(&self) -> BoxFuture<'_, Result<(), BackendError>>;
-    fn set_default_source(&self, node_id: u32) -> BoxFuture<'_, Result<(), BackendError>>;
-}
-
-// ---------------------------------------------------------------------------
-// Battery, Backlight (`sysfs`) & Power (`org.freedesktop.login1`) Models & Trait
-// ---------------------------------------------------------------------------
-
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum BatteryStatus {
     Charging,
@@ -189,10 +190,26 @@ pub struct BatteryState {
     pub time_remaining_mins: Option<u32>,
 }
 
+/// What a brightness device lights up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrightnessKind {
+    Display,
+    Keyboard,
+}
+
+impl BrightnessKind {
+    /// The `/sys/class` directory of the device, which logind also wants to know.
+    pub fn subsystem(self) -> &'static str {
+        match self {
+            Self::Display => "backlight",
+            Self::Keyboard => "leds",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BrightnessState {
-    /// Sysfs subsystem passed to `org.freedesktop.login1.Session.SetBrightness` (`"backlight"` or `"leds"`).
-    pub subsystem: String,
+    pub kind: BrightnessKind,
     /// Sysfs device directory name (e.g., `"apple-panel-bl"`, `"kbd_backlight"`).
     pub device: String,
     pub current: u32,
@@ -208,203 +225,57 @@ impl BrightnessState {
         }
     }
 
+    /// Converts `0.0..=1.0` to a device value. The display stays at 1% or more, because at 0 many
+    /// panels turn black and leave nothing to see the slider by.
     pub fn raw_from_percent(&self, percent: f32) -> u32 {
-        let clamped = percent.clamp(0.0, 1.0);
-        ((self.max as f32) * clamped).round() as u32
+        let lowest = match self.kind {
+            BrightnessKind::Display => (self.max / 100).max(1),
+            BrightnessKind::Keyboard => 0,
+        };
+        let raw = ((self.max as f32) * clamp_unit(percent)).round() as u32;
+        raw.max(lowest).min(self.max)
+    }
+
+    /// The level closest to `percent` that the device can be set to.
+    pub fn nearest_percent(&self, percent: f32) -> f32 {
+        let nearest = Self {
+            current: self.raw_from_percent(percent),
+            ..self.clone()
+        };
+        nearest.percent()
+    }
+
+    /// The device value after changing the brightness by `delta` (`0.05` is five percent).
+    pub fn raw_after_step(&self, delta: f32) -> u32 {
+        if !delta.is_finite() || delta == 0.0 {
+            return self.current.min(self.max);
+        }
+        self.raw_from_percent(self.percent() + delta)
     }
 }
 
-pub trait PowerBackend: Send + Sync {
-    fn set_brightness(
-        &self,
-        subsystem: &str,
-        device: &str,
-        value: u32,
-    ) -> BoxFuture<'_, Result<(), BackendError>>;
-    fn suspend(&self) -> BoxFuture<'_, Result<(), BackendError>>;
-    fn reboot(&self) -> BoxFuture<'_, Result<(), BackendError>>;
-    fn power_off(&self) -> BoxFuture<'_, Result<(), BackendError>>;
-}
-
-// ---------------------------------------------------------------------------
-// No-op Stub Backends (used in Milestone 0 and when daemons are absent)
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Default)]
-pub struct StubWifiBackend;
-
-impl WifiBackend for StubWifiBackend {
-    fn set_powered(&self, _powered: bool) -> BoxFuture<'_, Result<(), BackendError>> {
-        Box::pin(async { Err(BackendError::Unavailable("Wi-Fi backend not wired".into())) })
-    }
-    fn scan(&self) -> BoxFuture<'_, Result<(), BackendError>> {
-        Box::pin(async { Err(BackendError::Unavailable("Wi-Fi backend not wired".into())) })
-    }
-    fn connect(&self, _network_id: &str) -> BoxFuture<'_, Result<(), BackendError>> {
-        Box::pin(async { Err(BackendError::Unavailable("Wi-Fi backend not wired".into())) })
-    }
-    fn disconnect(&self) -> BoxFuture<'_, Result<(), BackendError>> {
-        Box::pin(async { Err(BackendError::Unavailable("Wi-Fi backend not wired".into())) })
-    }
-    fn refresh(&self) -> BoxFuture<'_, Result<(), BackendError>> {
-        Box::pin(async { Ok(()) })
-    }
-}
-
-#[derive(Debug, Default)]
-pub struct StubBluetoothBackend;
-
-impl BluetoothBackend for StubBluetoothBackend {
-    fn set_powered(&self, _powered: bool) -> BoxFuture<'_, Result<(), BackendError>> {
-        Box::pin(async {
-            Err(BackendError::Unavailable(
-                "Bluetooth backend not wired".into(),
-            ))
-        })
-    }
-    fn set_discovery(&self, _enabled: bool) -> BoxFuture<'_, Result<(), BackendError>> {
-        Box::pin(async {
-            Err(BackendError::Unavailable(
-                "Bluetooth backend not wired".into(),
-            ))
-        })
-    }
-    fn connect(&self, _device_path: &str) -> BoxFuture<'_, Result<(), BackendError>> {
-        Box::pin(async {
-            Err(BackendError::Unavailable(
-                "Bluetooth backend not wired".into(),
-            ))
-        })
-    }
-    fn disconnect(&self, _device_path: &str) -> BoxFuture<'_, Result<(), BackendError>> {
-        Box::pin(async {
-            Err(BackendError::Unavailable(
-                "Bluetooth backend not wired".into(),
-            ))
-        })
-    }
-    fn pair_and_connect(&self, _device_path: &str) -> BoxFuture<'_, Result<(), BackendError>> {
-        Box::pin(async {
-            Err(BackendError::Unavailable(
-                "Bluetooth backend not wired".into(),
-            ))
-        })
-    }
-}
-
-#[derive(Debug, Default)]
-pub struct StubAudioBackend;
-
-impl AudioBackend for StubAudioBackend {
-    fn refresh(&self) -> BoxFuture<'_, Result<AudioState, BackendError>> {
-        Box::pin(async { Ok(AudioState::default()) })
-    }
-    fn set_sink_volume(&self, _volume: f32) -> BoxFuture<'_, Result<(), BackendError>> {
-        Box::pin(async { Err(BackendError::Unavailable("Audio backend not wired".into())) })
-    }
-    fn adjust_sink_volume(&self, _delta: f32) -> BoxFuture<'_, Result<(), BackendError>> {
-        Box::pin(async { Err(BackendError::Unavailable("Audio backend not wired".into())) })
-    }
-    fn toggle_sink_mute(&self) -> BoxFuture<'_, Result<(), BackendError>> {
-        Box::pin(async { Err(BackendError::Unavailable("Audio backend not wired".into())) })
-    }
-    fn set_default_sink(&self, _node_id: u32) -> BoxFuture<'_, Result<(), BackendError>> {
-        Box::pin(async { Err(BackendError::Unavailable("Audio backend not wired".into())) })
-    }
-    fn set_source_volume(&self, _volume: f32) -> BoxFuture<'_, Result<(), BackendError>> {
-        Box::pin(async { Err(BackendError::Unavailable("Audio backend not wired".into())) })
-    }
-    fn toggle_source_mute(&self) -> BoxFuture<'_, Result<(), BackendError>> {
-        Box::pin(async { Err(BackendError::Unavailable("Audio backend not wired".into())) })
-    }
-    fn set_default_source(&self, _node_id: u32) -> BoxFuture<'_, Result<(), BackendError>> {
-        Box::pin(async { Err(BackendError::Unavailable("Audio backend not wired".into())) })
-    }
-}
-
-#[derive(Debug, Default)]
-pub struct StubPowerBackend;
-
-impl PowerBackend for StubPowerBackend {
-    fn set_brightness(
-        &self,
-        _subsystem: &str,
-        _device: &str,
-        _value: u32,
-    ) -> BoxFuture<'_, Result<(), BackendError>> {
-        Box::pin(async { Err(BackendError::Unavailable("Power backend not wired".into())) })
-    }
-    fn suspend(&self) -> BoxFuture<'_, Result<(), BackendError>> {
-        Box::pin(async { Err(BackendError::Unavailable("Power backend not wired".into())) })
-    }
-    fn reboot(&self) -> BoxFuture<'_, Result<(), BackendError>> {
-        Box::pin(async { Err(BackendError::Unavailable("Power backend not wired".into())) })
-    }
-    fn power_off(&self) -> BoxFuture<'_, Result<(), BackendError>> {
-        Box::pin(async { Err(BackendError::Unavailable("Power backend not wired".into())) })
-    }
-}
-
-/// Runtime bundle of all system backends wired into the single-threaded event loop.
+/// Handles to everything outside labbar that the event loop controls.
 #[derive(Clone)]
 pub struct Backends {
-    pub wifi: Arc<dyn WifiBackend>,
-    pub bluetooth: Arc<dyn BluetoothBackend>,
-    pub audio: Arc<dyn AudioBackend>,
-    pub power: Arc<dyn PowerBackend>,
+    pub wifi: Wifi,
+    pub bluetooth: Bluez,
+    pub audio: WpctlAudio,
+    pub power: Logind,
 }
 
 impl Backends {
-    /// Initializes all system backends on the current Tokio runtime and spawns
-    /// event-driven D-Bus and netlink listeners with zero polling loops.
+    /// Starts all backends on the current Tokio runtime without waiting for any of them.
     ///
-    /// Falls back cleanly to stub or inert backends whenever a daemon or system D-Bus
-    /// is unreachable at startup so `labbar` always launches.
-    pub async fn init(tx: mpsc::UnboundedSender<BackendEvent>) -> Self {
-        #[cfg(feature = "fedora-test")]
-        let (wifi, power): (Arc<dyn WifiBackend>, Arc<dyn PowerBackend>) = {
-            let wifi: Arc<dyn WifiBackend> =
-                Arc::new(wifi_nm::NmWifiBackend::new(tx.clone()).await);
-            let power: Arc<dyn PowerBackend> = match logind::LogindPowerBackend::connect().await {
-                Ok(backend) => Arc::new(backend),
-                Err(err) => {
-                    log::warn!("logind unavailable; falling back to stub power backend: {err}");
-                    Arc::new(StubPowerBackend)
-                }
-            };
-            (wifi, power)
-        };
-
-        #[cfg(not(feature = "fedora-test"))]
-        let (wifi, power): (Arc<dyn WifiBackend>, Arc<dyn PowerBackend>) =
-            match zbus::Connection::system().await {
-                Ok(conn) => {
-                    let power: Arc<dyn PowerBackend> =
-                        Arc::new(logind::LogindPowerBackend::new(conn.clone()));
-                    let wifi: Arc<dyn WifiBackend> =
-                        Arc::new(wifi_iwd::IwdWifiBackend::from_connection(conn, tx.clone()).await);
-                    (wifi, power)
-                }
-                Err(err) => {
-                    log::warn!(
-                        "system D-Bus unavailable for iwd/logind; falling back to stub backends: {err}"
-                    );
-                    let _ = tx.send(BackendEvent::WifiUpdated(WifiState::default()));
-                    (Arc::new(StubWifiBackend), Arc::new(StubPowerBackend))
-                }
-            };
-
-        let bluetooth: Arc<dyn BluetoothBackend> = Arc::new(bluez::BluezBackend::spawn(tx.clone()));
-        let audio: Arc<dyn AudioBackend> =
-            Arc::new(audio::WpctlAudioBackend::new(Some(tx.clone())));
-
-        sysfs::spawn_power_uevent_watcher(tx);
-
+    /// The state of each arrives as a [`BackendEvent`] once it is known, so a slow or missing
+    /// service never holds up the bar.
+    pub fn spawn(events: &mpsc::UnboundedSender<BackendEvent>) -> Self {
+        let bus = SystemBus::default();
+        sysfs::spawn_power_uevent_watcher(events.clone());
         Self {
-            wifi,
-            bluetooth,
-            audio,
-            power,
+            wifi: Wifi::spawn(bus.clone(), events.clone()),
+            bluetooth: Bluez::spawn(events.clone()),
+            audio: WpctlAudio::new(events.clone()),
+            power: Logind::new(bus),
         }
     }
 }
@@ -413,18 +284,58 @@ impl Backends {
 mod tests {
     use super::*;
 
+    fn device(kind: BrightnessKind, current: u32, max: u32) -> BrightnessState {
+        BrightnessState {
+            kind,
+            device: "test".into(),
+            current,
+            max,
+        }
+    }
+
     #[test]
-    fn brightness_percent_and_raw_roundtrip() {
-        let b = BrightnessState {
-            subsystem: "backlight".into(),
-            device: "apple-panel-bl".into(),
-            current: 256,
-            max: 512,
+    fn brightness_converts_between_percent_and_device_values() {
+        let display = device(BrightnessKind::Display, 256, 512);
+        assert!((display.percent() - 0.5).abs() < f32::EPSILON);
+        assert_eq!(display.raw_from_percent(0.5), 256);
+        assert_eq!(display.raw_from_percent(1.0), 512);
+        assert_eq!(display.raw_from_percent(1.5), 512);
+    }
+
+    #[test]
+    fn display_never_turns_black_but_the_keyboard_can_turn_off() {
+        assert_eq!(
+            device(BrightnessKind::Display, 9, 512).raw_from_percent(0.0),
+            5
+        );
+        assert_eq!(
+            device(BrightnessKind::Display, 1, 15).raw_from_percent(-0.2),
+            1
+        );
+        assert_eq!(
+            device(BrightnessKind::Keyboard, 9, 255).raw_from_percent(0.0),
+            0
+        );
+    }
+
+    #[test]
+    fn brightness_steps_stay_in_range() {
+        let step = |current, max, delta| {
+            device(BrightnessKind::Display, current, max).raw_after_step(delta)
         };
-        assert!((b.percent() - 0.5).abs() < f32::EPSILON);
-        assert_eq!(b.raw_from_percent(0.0), 0);
-        assert_eq!(b.raw_from_percent(1.0), 512);
-        assert_eq!(b.raw_from_percent(1.5), 512);
-        assert_eq!(b.raw_from_percent(-0.2), 0);
+        assert_eq!(step(50, 100, 0.05), 55);
+        assert_eq!(step(50, 100, -0.05), 45);
+        assert_eq!(step(98, 100, 0.05), 100);
+        assert_eq!(step(100, 100, 0.05), 100);
+        assert_eq!(step(2, 100, -0.05), 1);
+        assert_eq!(step(256, 512, 0.05), 282);
+        assert_eq!(step(256, 512, -0.05), 230);
+        assert_eq!(step(0, 0, 0.05), 0);
+        assert_eq!(step(50, 100, 0.0), 50);
+        assert_eq!(step(50, 100, f32::NAN), 50);
+        assert_eq!(step(120, 100, 0.0), 100);
+
+        let keyboard = device(BrightnessKind::Keyboard, 2, 100);
+        assert_eq!(keyboard.raw_after_step(-0.05), 0);
     }
 }

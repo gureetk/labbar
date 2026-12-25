@@ -5,7 +5,7 @@ use crate::backends::{BatteryState, BatteryStatus};
 use crate::render::text::TextRenderer;
 use crate::render::{fill_rounded_rect, stroke_rounded_rect};
 use crate::settings::TaskbarView;
-use crate::state::{AppState, ConfirmAction, Rect, UiAction};
+use crate::state::{AppState, ConfirmAction, Rect, Slider, UiAction};
 use crate::theme::{ColorPalette, FontConfig, RgbaColor};
 use crate::ui::widgets::{self, MAX_POPUP_HEIGHT, POPUP_PADDING, SLIDER_HEIGHT, TILE_RADIUS};
 use crate::ui::{PopupOutcome, PopupView};
@@ -60,12 +60,6 @@ const ICON_LOCK: &str = "\u{f023}"; // fa-lock
 const ICON_MOON: &str = "\u{f186}"; // fa-moon
 const ICON_REBOOT: &str = "\u{f2f1}"; // fa-rotate-right
 const ICON_POWER: &str = "\u{f011}"; // fa-power-off
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ActiveSlider {
-    DisplayBrightness,
-    KbdBrightness,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum QuickAction {
@@ -129,15 +123,15 @@ struct ControlLayout {
 
 impl ControlLayout {
     fn hit_test(&self, x: f32, y: f32) -> Option<HitTarget> {
-        if let Some(row) = self.display_slider {
-            if row.hit_rect.contains(x, y) {
-                return Some(HitTarget::DisplaySlider);
-            }
+        if let Some(row) = self.display_slider
+            && row.hit_rect.contains(x, y)
+        {
+            return Some(HitTarget::DisplaySlider);
         }
-        if let Some(row) = self.kbd_slider {
-            if row.hit_rect.contains(x, y) {
-                return Some(HitTarget::KbdSlider);
-            }
+        if let Some(row) = self.kbd_slider
+            && row.hit_rect.contains(x, y)
+        {
+            return Some(HitTarget::KbdSlider);
         }
         if let Some(row) = self.taskbar_row {
             for (rect, view) in row.segments {
@@ -154,10 +148,11 @@ impl ControlLayout {
         None
     }
 
-    fn slider_rect(&self, slider: ActiveSlider) -> Option<Rect> {
+    fn slider_rect(&self, slider: Slider) -> Option<Rect> {
         match slider {
-            ActiveSlider::DisplayBrightness => self.display_slider.map(|r| r.slider_rect),
-            ActiveSlider::KbdBrightness => self.kbd_slider.map(|r| r.slider_rect),
+            Slider::DisplayBrightness => self.display_slider.map(|r| r.slider_rect),
+            Slider::KeyboardBrightness => self.kbd_slider.map(|r| r.slider_rect),
+            Slider::OutputVolume | Slider::InputVolume => None,
         }
     }
 }
@@ -189,7 +184,7 @@ pub fn format_battery_eta(status: BatteryStatus, mins: Option<u32>) -> Option<St
 /// Native CPU-rendered Control Center popover with brightness sliders, battery card,
 /// and 2×4 quick-action grid featuring two-step inline confirmation for Reboot/Power Off.
 pub struct ControlCenterPopup {
-    dragging: Option<ActiveSlider>,
+    dragging: Option<Slider>,
     drag_value: f32,
     hovered: Option<HitTarget>,
 }
@@ -275,19 +270,20 @@ impl ControlCenterPopup {
         }
     }
 
-    fn effective_slider_value(&self, slider: ActiveSlider, state: &AppState) -> f32 {
-        if self.dragging == Some(slider) {
-            return self.drag_value;
-        }
-        match slider {
-            ActiveSlider::DisplayBrightness => state
-                .display_brightness
-                .as_ref()
-                .map_or(0.0, |b| b.percent()),
-            ActiveSlider::KbdBrightness => {
-                state.kbd_brightness.as_ref().map_or(0.0, |b| b.percent())
+    /// The position of a brightness slider. While it is being dragged, that is the level the
+    /// device ends up at, which for the display is never quite zero.
+    fn slider_value(&self, slider: Slider, state: &AppState) -> f32 {
+        let brightness = match slider {
+            Slider::DisplayBrightness => state.display_brightness.as_ref(),
+            _ => state.kbd_brightness.as_ref(),
+        };
+        brightness.map_or(0.0, |brightness| {
+            if self.dragging == Some(slider) {
+                brightness.nearest_percent(self.drag_value)
+            } else {
+                brightness.percent()
             }
-        }
+        })
     }
 }
 
@@ -323,15 +319,15 @@ impl PopupView for ControlCenterPopup {
         widgets::draw_popover_frame(pixmap, layout.width, layout.height, theme, scale);
 
         if let Some(row) = layout.display_slider {
-            let value = self.effective_slider_value(ActiveSlider::DisplayBrightness, state);
-            let active = self.dragging == Some(ActiveSlider::DisplayBrightness)
+            let value = self.slider_value(Slider::DisplayBrightness, state);
+            let active = self.dragging == Some(Slider::DisplayBrightness)
                 || self.hovered == Some(HitTarget::DisplaySlider);
             draw_slider_row(pixmap, text, row, ICON_SUN, value, active, theme, scale);
         }
 
         if let Some(row) = layout.kbd_slider {
-            let value = self.effective_slider_value(ActiveSlider::KbdBrightness, state);
-            let active = self.dragging == Some(ActiveSlider::KbdBrightness)
+            let value = self.slider_value(Slider::KeyboardBrightness, state);
+            let active = self.dragging == Some(Slider::KeyboardBrightness)
                 || self.hovered == Some(HitTarget::KbdSlider);
             draw_slider_row(
                 pixmap,
@@ -441,14 +437,11 @@ impl PopupView for ControlCenterPopup {
                         actions.push(UiAction::DisarmConfirm);
                     }
                     let percent = widgets::slider_value_at_x(row.slider_rect, x);
-                    self.dragging = Some(ActiveSlider::DisplayBrightness);
+                    self.dragging = Some(Slider::DisplayBrightness);
                     self.drag_value = percent;
                     self.hovered = Some(HitTarget::DisplaySlider);
                     dirty = true;
-                    actions.push(UiAction::SetDisplayBrightness {
-                        percent,
-                        final_write: false,
-                    });
+                    actions.push(brightness_action(Slider::DisplayBrightness, percent, false));
                 }
             }
             HitTarget::KbdSlider => {
@@ -457,14 +450,15 @@ impl PopupView for ControlCenterPopup {
                         actions.push(UiAction::DisarmConfirm);
                     }
                     let percent = widgets::slider_value_at_x(row.slider_rect, x);
-                    self.dragging = Some(ActiveSlider::KbdBrightness);
+                    self.dragging = Some(Slider::KeyboardBrightness);
                     self.drag_value = percent;
                     self.hovered = Some(HitTarget::KbdSlider);
                     dirty = true;
-                    actions.push(UiAction::SetKbdBrightness {
+                    actions.push(brightness_action(
+                        Slider::KeyboardBrightness,
                         percent,
-                        final_write: false,
-                    });
+                        false,
+                    ));
                 }
             }
             HitTarget::TaskbarView(view) => {
@@ -603,16 +597,11 @@ fn slider_changed_meaningfully(prev: f32, next: f32) -> bool {
     (next - prev).abs() >= DRAG_EPSILON || ((next == 0.0 || next == 1.0) && next != prev)
 }
 
-fn brightness_action(slider: ActiveSlider, percent: f32, final_write: bool) -> UiAction {
-    match slider {
-        ActiveSlider::DisplayBrightness => UiAction::SetDisplayBrightness {
-            percent,
-            final_write,
-        },
-        ActiveSlider::KbdBrightness => UiAction::SetKbdBrightness {
-            percent,
-            final_write,
-        },
+fn brightness_action(slider: Slider, percent: f32, final_write: bool) -> UiAction {
+    UiAction::SetSlider {
+        slider,
+        value: percent,
+        final_write,
     }
 }
 
@@ -659,11 +648,7 @@ fn draw_slider_row(
 ) {
     let colors = &theme.colors;
     let font = &theme.font;
-    let icon_color = if active {
-        colors.accent_color()
-    } else {
-        colors.fg_color()
-    };
+    let icon_color = if active { colors.accent } else { colors.fg };
 
     text.draw_text_centered(
         pixmap,
@@ -697,7 +682,7 @@ fn draw_slider_row(
         &font.family,
         readout_size,
         false,
-        colors.muted_color(),
+        colors.muted,
         scale,
     );
 }
@@ -725,17 +710,11 @@ fn draw_taskbar_row(
         &font.family,
         font_size,
         false,
-        colors.fg_color(),
+        colors.fg,
         scale,
     );
 
-    fill_rounded_rect(
-        pixmap,
-        row.track_rect,
-        TILE_RADIUS,
-        colors.hover_color(),
-        scale,
-    );
+    fill_rounded_rect(pixmap, row.track_rect, TILE_RADIUS, colors.hover, scale);
     for ((rect, view), (_, label)) in row.segments.into_iter().zip(TASKBAR_VIEWS) {
         let is_selected = view == selected;
         if is_selected {
@@ -746,14 +725,14 @@ fn draw_taskbar_row(
                 rect.height - TASKBAR_SEGMENT_INSET * 2.0,
             );
             let radius = TILE_RADIUS - TASKBAR_SEGMENT_INSET;
-            fill_rounded_rect(pixmap, pill, radius, colors.accent_color(), scale);
+            fill_rounded_rect(pixmap, pill, radius, colors.accent, scale);
         }
         let color = if is_selected {
-            colors.bg_color()
+            colors.bg
         } else if hovered == Some(view) {
-            colors.fg_color()
+            colors.fg
         } else {
-            colors.muted_color()
+            colors.muted
         };
         text.draw_text_centered(
             pixmap,
@@ -777,9 +756,9 @@ fn draw_battery_card(
     font: &FontConfig,
     scale: f32,
 ) {
-    let card_bg = blend_rgb(colors.bg_color(), colors.hover_color(), 0.65);
+    let card_bg = widgets::blend_rgb(colors.bg, colors.hover, 0.65);
     fill_rounded_rect(pixmap, rect, TILE_RADIUS, card_bg, scale);
-    stroke_rounded_rect(pixmap, rect, TILE_RADIUS, 1.0, colors.border_color(), scale);
+    stroke_rounded_rect(pixmap, rect, TILE_RADIUS, 1.0, colors.border, scale);
 
     let pct = battery.percent.min(100);
     let pct_text = format!("{pct}%");
@@ -813,7 +792,7 @@ fn draw_battery_card(
         &font.family,
         pct_size,
         true,
-        colors.fg_color(),
+        colors.fg,
         scale,
     );
 
@@ -854,7 +833,7 @@ fn draw_battery_card(
                 &font.family,
                 watts_size,
                 false,
-                colors.muted_color(),
+                colors.muted,
                 scale,
             );
         }
@@ -873,7 +852,7 @@ fn draw_battery_card(
             &font.family,
             eta_size,
             false,
-            colors.muted_color(),
+            colors.muted,
             scale,
         );
     }
@@ -885,20 +864,20 @@ fn battery_status_badge(
     colors: &ColorPalette,
 ) -> (&'static str, RgbaColor) {
     match status {
-        BatteryStatus::Charging => ("Charging", colors.green_color()),
-        BatteryStatus::Full => ("Full", colors.green_color()),
+        BatteryStatus::Charging => ("Charging", colors.green),
+        BatteryStatus::Full => ("Full", colors.green),
         BatteryStatus::Discharging => {
             let color = if pct <= 10 {
-                colors.red_color()
+                colors.red
             } else if pct <= 20 {
-                colors.amber_color()
+                colors.amber
             } else {
-                colors.fg_color()
+                colors.fg
             };
             ("Discharging", color)
         }
-        BatteryStatus::NotCharging => ("Not charging", colors.muted_color()),
-        BatteryStatus::Unknown => ("Unknown", colors.muted_color()),
+        BatteryStatus::NotCharging => ("Not charging", colors.muted),
+        BatteryStatus::Unknown => ("Unknown", colors.muted),
     }
 }
 
@@ -923,9 +902,9 @@ fn draw_quick_tile(
                 (
                     ICON_BELL_SLASH,
                     "Do Not Disturb",
-                    Some(colors.amber_color()),
-                    colors.bg_color(),
-                    colors.bg_color(),
+                    Some(colors.amber),
+                    colors.bg,
+                    colors.bg,
                     true,
                 )
             } else {
@@ -933,71 +912,36 @@ fn draw_quick_tile(
                     ICON_BELL_SLASH,
                     "Do Not Disturb",
                     None,
-                    colors.fg_color(),
-                    colors.fg_color(),
+                    colors.fg,
+                    colors.fg,
                     false,
                 )
             }
         }
-        QuickAction::Screenshot => (
-            ICON_CAMERA,
-            "Screenshot",
-            None,
-            colors.fg_color(),
-            colors.fg_color(),
-            false,
-        ),
+        QuickAction::Screenshot => (ICON_CAMERA, "Screenshot", None, colors.fg, colors.fg, false),
         QuickAction::DisplayScale => (
             ICON_DISPLAY,
             "Display Scale",
             None,
-            colors.fg_color(),
-            colors.fg_color(),
+            colors.fg,
+            colors.fg,
             false,
         ),
-        QuickAction::Keybinds => (
-            ICON_KEYBOARD,
-            "Keybinds",
-            None,
-            colors.fg_color(),
-            colors.fg_color(),
-            false,
-        ),
-        QuickAction::Lock => (
-            ICON_LOCK,
-            "Lock",
-            None,
-            colors.fg_color(),
-            colors.fg_color(),
-            false,
-        ),
-        QuickAction::Suspend => (
-            ICON_MOON,
-            "Suspend",
-            None,
-            colors.fg_color(),
-            colors.fg_color(),
-            false,
-        ),
+        QuickAction::Keybinds => (ICON_KEYBOARD, "Keybinds", None, colors.fg, colors.fg, false),
+        QuickAction::Lock => (ICON_LOCK, "Lock", None, colors.fg, colors.fg, false),
+        QuickAction::Suspend => (ICON_MOON, "Suspend", None, colors.fg, colors.fg, false),
         QuickAction::Reboot => {
             if armed_confirm == Some(ConfirmAction::Reboot) {
                 (
                     ICON_REBOOT,
                     "Confirm?",
-                    Some(colors.red_color()),
-                    colors.bg_color(),
-                    colors.bg_color(),
+                    Some(colors.red),
+                    colors.bg,
+                    colors.bg,
                     true,
                 )
             } else {
-                (
-                    ICON_REBOOT,
-                    "Reboot",
-                    None,
-                    colors.red_color(),
-                    colors.red_color(),
-                    false,
-                )
+                (ICON_REBOOT, "Reboot", None, colors.red, colors.red, false)
             }
         }
         QuickAction::PowerOff => {
@@ -1005,20 +949,13 @@ fn draw_quick_tile(
                 (
                     ICON_POWER,
                     "Confirm?",
-                    Some(colors.red_color()),
-                    colors.bg_color(),
-                    colors.bg_color(),
+                    Some(colors.red),
+                    colors.bg,
+                    colors.bg,
                     true,
                 )
             } else {
-                (
-                    ICON_POWER,
-                    "Power Off",
-                    None,
-                    colors.red_color(),
-                    colors.red_color(),
-                    false,
-                )
+                (ICON_POWER, "Power Off", None, colors.red, colors.red, false)
             }
         }
     };
@@ -1056,19 +993,6 @@ fn draw_quick_tile(
     );
 }
 
-#[inline]
-fn blend_rgb(base: RgbaColor, overlay: RgbaColor, t: f32) -> RgbaColor {
-    let t = t.clamp(0.0, 1.0);
-    let inv = 1.0 - t;
-    let mix = |a: u8, b: u8| -> u8 { (f32::from(a) * inv + f32::from(b) * t).round() as u8 };
-    RgbaColor::rgba(
-        mix(base.r, overlay.r),
-        mix(base.g, overlay.g),
-        mix(base.b, overlay.b),
-        base.a,
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use chrono::Local;
@@ -1076,20 +1000,20 @@ mod tests {
     use tiny_skia::{Color, Pixmap};
 
     use super::*;
-    use crate::backends::BrightnessState;
+    use crate::backends::{BrightnessKind, BrightnessState};
     use crate::state::WorkspaceInfo;
     use crate::theme::Theme;
 
     fn sample_state() -> AppState {
         let mut state = AppState::new(Theme::default(), Local::now());
         state.display_brightness = Some(BrightnessState {
-            subsystem: "backlight".into(),
+            kind: BrightnessKind::Display,
             device: "apple-panel-bl".into(),
             current: 50,
             max: 100,
         });
         state.kbd_brightness = Some(BrightnessState {
-            subsystem: "leds".into(),
+            kind: BrightnessKind::Keyboard,
             device: "kbd_backlight".into(),
             current: 25,
             max: 100,
@@ -1238,7 +1162,8 @@ mod tests {
         assert_eq!(res.actions[0], UiAction::DisarmConfirm);
         assert!(matches!(
             res.actions[1],
-            UiAction::SetDisplayBrightness {
+            UiAction::SetSlider {
+                slider: Slider::DisplayBrightness,
                 final_write: false,
                 ..
             }
@@ -1389,9 +1314,9 @@ mod tests {
         let layout = ControlCenterPopup::compute_layout(&state);
         let mut popup = ControlCenterPopup::new();
 
-        for (row, is_display) in [
-            (layout.display_slider.unwrap(), true),
-            (layout.kbd_slider.unwrap(), false),
+        for (row, slider) in [
+            (layout.display_slider.unwrap(), Slider::DisplayBrightness),
+            (layout.kbd_slider.unwrap(), Slider::KeyboardBrightness),
         ] {
             let sr = row.slider_rect;
             let mid_y = sr.y + sr.height * 0.5;
@@ -1406,24 +1331,7 @@ mod tests {
             // Press emits final_write: false.
             let press = popup.on_pointer_down(x_25, mid_y, BTN_LEFT, &state);
             assert!(press.dirty);
-            assert_eq!(press.actions.len(), 1);
-            match press.actions[0] {
-                UiAction::SetDisplayBrightness {
-                    percent,
-                    final_write,
-                } if is_display => {
-                    assert!(!final_write);
-                    assert!((percent - 0.25).abs() < 1e-4);
-                }
-                UiAction::SetKbdBrightness {
-                    percent,
-                    final_write,
-                } if !is_display => {
-                    assert!(!final_write);
-                    assert!((percent - 0.25).abs() < 1e-4);
-                }
-                ref other => panic!("unexpected press action: {other:?}"),
-            }
+            assert_eq!(press.actions, [brightness_action(slider, 0.25, false)]);
 
             // Identical move produces no action and stays clean.
             let noop = popup.on_pointer_move(x_25, mid_y, &state);
@@ -1433,24 +1341,7 @@ mod tests {
             // Drag move emits final_write: false.
             let drag = popup.on_pointer_move(x_75, mid_y, &state);
             assert!(drag.dirty);
-            assert_eq!(drag.actions.len(), 1);
-            match drag.actions[0] {
-                UiAction::SetDisplayBrightness {
-                    percent,
-                    final_write,
-                } if is_display => {
-                    assert!(!final_write);
-                    assert!((percent - 0.75).abs() < 1e-4);
-                }
-                UiAction::SetKbdBrightness {
-                    percent,
-                    final_write,
-                } if !is_display => {
-                    assert!(!final_write);
-                    assert!((percent - 0.75).abs() < 1e-4);
-                }
-                ref other => panic!("unexpected drag action: {other:?}"),
-            }
+            assert_eq!(drag.actions, [brightness_action(slider, 0.75, false)]);
 
             // Right-button release does not end the drag.
             let wrong_up = popup.on_pointer_up(x_75, mid_y, BTN_RIGHT, &state);
@@ -1460,24 +1351,7 @@ mod tests {
             // Left-button release emits final_write: true.
             let release = popup.on_pointer_up(sr.x + sr.width, mid_y, BTN_LEFT, &state);
             assert!(release.dirty);
-            assert_eq!(release.actions.len(), 1);
-            match release.actions[0] {
-                UiAction::SetDisplayBrightness {
-                    percent,
-                    final_write,
-                } if is_display => {
-                    assert!(final_write);
-                    assert!((percent - 1.0).abs() < 1e-4);
-                }
-                UiAction::SetKbdBrightness {
-                    percent,
-                    final_write,
-                } if !is_display => {
-                    assert!(final_write);
-                    assert!((percent - 1.0).abs() < 1e-4);
-                }
-                ref other => panic!("unexpected release action: {other:?}"),
-            }
+            assert_eq!(release.actions, [brightness_action(slider, 1.0, true)]);
             assert!(popup.dragging.is_none());
         }
     }

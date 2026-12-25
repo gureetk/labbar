@@ -3,12 +3,12 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use tiny_skia::Color;
+use toml::{Table, Value};
 
 /// Complete theme and script configuration for `labbar`.
 ///
 /// Loaded from `~/.config/labbar/theme.toml` with compiled-in dark + coral defaults.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
-#[serde(default)]
 pub struct Theme {
     pub bar: BarGeometry,
     pub font: FontConfig,
@@ -19,37 +19,61 @@ pub struct Theme {
 impl Theme {
     /// Loads theme overrides from `$XDG_CONFIG_HOME/labbar/theme.toml`, falling back to
     /// `$HOME/.config/labbar/theme.toml` and then compiled-in defaults.
-    pub fn load() -> Self {
-        let Some(path) = default_config_path_from(
+    ///
+    /// Also returns what is wrong with the file, in words for the user.
+    pub fn load() -> (Self, Vec<String>) {
+        let path = default_config_path_from(
             std::env::var_os("XDG_CONFIG_HOME").as_deref(),
             std::env::var_os("HOME").as_deref(),
-        ) else {
-            return Self::default();
-        };
-        Self::load_from_path(&path)
+        );
+        path.map_or_else(Default::default, |path| Self::load_from_path(&path))
     }
 
-    /// Loads theme overrides from `path`, falling back to [`Theme::default`].
-    ///
-    /// Missing files return defaults silently; unreadable files and malformed TOML log a warning
-    /// via `log::warn!` and never panic.
-    pub fn load_from_path(path: &Path) -> Self {
-        let contents = match std::fs::read_to_string(path) {
-            Ok(contents) => contents,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Self::default(),
+    fn load_from_path(path: &Path) -> (Self, Vec<String>) {
+        match std::fs::read_to_string(path) {
+            Ok(contents) => Self::parse(&contents),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Default::default(),
+            Err(err) => (Self::default(), vec![err.to_string()]),
+        }
+    }
+
+    /// Applies the settings in `contents` to the defaults one by one, so that a mistake in one of
+    /// them does not affect the others.
+    fn parse(contents: &str) -> (Self, Vec<String>) {
+        let mut theme = Self::default();
+        let given: Table = match contents.parse() {
+            Ok(given) => given,
             Err(err) => {
-                log::warn!("failed to read theme config `{}`: {err}", path.display());
-                return Self::default();
+                // The message alone does not say where the mistake is, but the first line does.
+                let location = err.to_string();
+                let location = location.lines().next().unwrap_or_default();
+                return (theme, vec![format!("{location}: {}", err.message())]);
             }
         };
 
-        match toml::from_str::<Self>(&contents) {
-            Ok(theme) => theme,
-            Err(err) => {
-                log::warn!("failed to parse theme config `{}`: {err}", path.display());
-                Self::default()
+        let mut merged = Table::try_from(&theme).expect("the default theme is valid TOML");
+        let mut problems = Vec::new();
+        for (section, settings) in given {
+            let (Some(Value::Table(known)), Value::Table(settings)) =
+                (merged.get(&section).cloned(), settings)
+            else {
+                problems.push(format!("`{section}` is not a section of the theme"));
+                continue;
+            };
+            for (key, value) in settings {
+                if !known.contains_key(&key) {
+                    problems.push(format!("`{section}.{key}` does not exist"));
+                    continue;
+                }
+                let mut candidate = merged.clone();
+                candidate[&section][&key] = value;
+                match candidate.clone().try_into() {
+                    Ok(changed) => (theme, merged) = (changed, candidate),
+                    Err(err) => problems.push(format!("`{section}.{key}`: {}", err.message())),
+                }
             }
         }
+        (theme, problems)
     }
 
     /// Logical exclusive zone reserved at the top edge (`pill height + top margin`).
@@ -79,7 +103,6 @@ fn default_config_path_from(
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(default)]
 pub struct BarGeometry {
     pub height: u32,
     pub margin_top: u32,
@@ -109,7 +132,6 @@ impl Default for BarGeometry {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(default)]
 pub struct FontConfig {
     pub family: String,
     pub icon_family: String,
@@ -129,75 +151,35 @@ impl Default for FontConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(default)]
 pub struct ColorPalette {
-    pub bg: String,
-    pub hover: String,
-    pub border: String,
-    pub fg: String,
-    pub muted: String,
-    pub accent: String,
-    pub green: String,
-    pub amber: String,
-    pub red: String,
+    pub bg: RgbaColor,
+    pub hover: RgbaColor,
+    pub border: RgbaColor,
+    pub fg: RgbaColor,
+    pub muted: RgbaColor,
+    pub accent: RgbaColor,
+    pub green: RgbaColor,
+    pub amber: RgbaColor,
+    pub red: RgbaColor,
 }
 
 impl Default for ColorPalette {
     fn default() -> Self {
         Self {
-            bg: "#16161e".to_owned(),
-            hover: "#2a2c3a".to_owned(),
-            border: "#2a2c3a".to_owned(),
-            fg: "#e6e6ef".to_owned(),
-            muted: "#8a8ca0".to_owned(),
-            accent: "#ff7f6b".to_owned(),
-            green: "#9ece6a".to_owned(),
-            amber: "#e0af68".to_owned(),
-            red: "#f7768e".to_owned(),
+            bg: RgbaColor::rgb(0x16, 0x16, 0x1e),
+            hover: RgbaColor::rgb(0x2a, 0x2c, 0x3a),
+            border: RgbaColor::rgb(0x2a, 0x2c, 0x3a),
+            fg: RgbaColor::rgb(0xe6, 0xe6, 0xef),
+            muted: RgbaColor::rgb(0x8a, 0x8c, 0xa0),
+            accent: RgbaColor::rgb(0xff, 0x7f, 0x6b),
+            green: RgbaColor::rgb(0x9e, 0xce, 0x6a),
+            amber: RgbaColor::rgb(0xe0, 0xaf, 0x68),
+            red: RgbaColor::rgb(0xf7, 0x76, 0x8e),
         }
     }
 }
 
-impl ColorPalette {
-    pub fn bg_color(&self) -> RgbaColor {
-        parse_hex_color(&self.bg).unwrap_or(RgbaColor::rgb(0x16, 0x16, 0x1e))
-    }
-
-    pub fn hover_color(&self) -> RgbaColor {
-        parse_hex_color(&self.hover).unwrap_or(RgbaColor::rgb(0x2a, 0x2c, 0x3a))
-    }
-
-    pub fn border_color(&self) -> RgbaColor {
-        parse_hex_color(&self.border).unwrap_or(RgbaColor::rgb(0x2a, 0x2c, 0x3a))
-    }
-
-    pub fn fg_color(&self) -> RgbaColor {
-        parse_hex_color(&self.fg).unwrap_or(RgbaColor::rgb(0xe6, 0xe6, 0xef))
-    }
-
-    pub fn muted_color(&self) -> RgbaColor {
-        parse_hex_color(&self.muted).unwrap_or(RgbaColor::rgb(0x8a, 0x8c, 0xa0))
-    }
-
-    pub fn accent_color(&self) -> RgbaColor {
-        parse_hex_color(&self.accent).unwrap_or(RgbaColor::rgb(0xff, 0x7f, 0x6b))
-    }
-
-    pub fn green_color(&self) -> RgbaColor {
-        parse_hex_color(&self.green).unwrap_or(RgbaColor::rgb(0x9e, 0xce, 0x6a))
-    }
-
-    pub fn amber_color(&self) -> RgbaColor {
-        parse_hex_color(&self.amber).unwrap_or(RgbaColor::rgb(0xe0, 0xaf, 0x68))
-    }
-
-    pub fn red_color(&self) -> RgbaColor {
-        parse_hex_color(&self.red).unwrap_or(RgbaColor::rgb(0xf7, 0x76, 0x8e))
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(default)]
 pub struct ScriptsConfig {
     pub launcher: String,
     pub notifications: String,
@@ -222,21 +204,6 @@ impl Default for ScriptsConfig {
     }
 }
 
-impl ScriptsConfig {
-    /// Returns a copy with leading `~/` expanded in every script path via `$HOME`.
-    pub fn expanded(&self) -> Self {
-        Self {
-            launcher: expand_tilde(&self.launcher),
-            notifications: expand_tilde(&self.notifications),
-            osd: expand_tilde(&self.osd),
-            screenshot: expand_tilde(&self.screenshot),
-            scale: expand_tilde(&self.scale),
-            keybinds: expand_tilde(&self.keybinds),
-            lock: expand_tilde(&self.lock),
-        }
-    }
-}
-
 /// Expands a leading `~/` prefix using `$HOME`.
 ///
 /// Paths without a leading `~/` (or when `$HOME` is unset/empty) are returned unchanged.
@@ -246,17 +213,18 @@ pub fn expand_tilde(path: &str) -> String {
 }
 
 fn expand_tilde_with_home(path: &str, home: Option<&str>) -> String {
-    if let Some(rest) = path.strip_prefix("~/") {
-        if let Some(home) = home.filter(|h| !h.is_empty()) {
-            let base = home.trim_end_matches('/');
-            return format!("{base}/{rest}");
-        }
+    if let Some(rest) = path.strip_prefix("~/")
+        && let Some(home) = home.filter(|h| !h.is_empty())
+    {
+        let base = home.trim_end_matches('/');
+        return format!("{base}/{rest}");
     }
     path.to_owned()
 }
 
-/// Non-premultiplied 8-bit sRGBA color.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Non-premultiplied 8-bit sRGBA color, written as `#rrggbb` or `#rrggbbaa` in the theme.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
 pub struct RgbaColor {
     pub r: u8,
     pub g: u8,
@@ -284,32 +252,36 @@ impl RgbaColor {
     pub fn to_tiny_skia(self) -> Color {
         Color::from_rgba8(self.r, self.g, self.b, self.a)
     }
+}
 
-    /// Converts to `cosmic_text::Color`.
-    pub fn to_cosmic(self) -> cosmic_text::Color {
-        cosmic_text::Color::rgba(self.r, self.g, self.b, self.a)
+impl TryFrom<String> for RgbaColor {
+    type Error = String;
+
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        parse_hex_color(&text).ok_or_else(|| format!("\"{text}\" is not a color like #ff7f6b"))
+    }
+}
+
+impl From<RgbaColor> for String {
+    fn from(RgbaColor { r, g, b, a }: RgbaColor) -> Self {
+        format!("#{r:02x}{g:02x}{b:02x}{a:02x}")
     }
 }
 
 /// Parses `#RRGGBB` or `#RRGGBBAA` (with or without leading `#`) into `RgbaColor`.
-pub fn parse_hex_color(input: &str) -> Option<RgbaColor> {
-    let hex = input.trim().strip_prefix('#').unwrap_or(input.trim());
-    match hex.len() {
-        6 => {
-            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
-            Some(RgbaColor::rgb(r, g, b))
-        }
-        8 => {
-            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
-            let a = u8::from_str_radix(&hex[6..8], 16).ok()?;
-            Some(RgbaColor::rgba(r, g, b, a))
-        }
-        _ => None,
+fn parse_hex_color(input: &str) -> Option<RgbaColor> {
+    let input = input.trim();
+    let hex = input.strip_prefix('#').unwrap_or(input);
+    if !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
     }
+    let value = u32::from_str_radix(hex, 16).ok()?;
+    let [r, g, b, a] = match hex.len() {
+        6 => ((value << 8) | 0xff).to_be_bytes(),
+        8 => value.to_be_bytes(),
+        _ => return None,
+    };
+    Some(RgbaColor::rgba(r, g, b, a))
 }
 
 #[cfg(test)]
@@ -319,13 +291,11 @@ mod tests {
     #[test]
     fn default_theme_matches_example_toml() {
         let example = include_str!("../config/theme.toml");
-        let parsed: Theme = toml::from_str(example).expect("config/theme.toml must be valid TOML");
+        let (parsed, problems) = Theme::parse(example);
+        assert_eq!(problems, [""; 0]);
         assert_eq!(parsed, Theme::default());
         assert_eq!(parsed.exclusive_zone(), 36);
-        assert_eq!(
-            parsed.colors.accent_color(),
-            RgbaColor::rgb(0xff, 0x7f, 0x6b)
-        );
+        assert_eq!(parsed.colors.accent, RgbaColor::rgb(0xff, 0x7f, 0x6b));
     }
 
     #[test]
@@ -339,88 +309,91 @@ mod tests {
             Some(RgbaColor::rgba(0x16, 0x16, 0x1e, 0xeb))
         );
         assert_eq!(parse_hex_color("#zzz"), None);
-        assert_eq!(parse_hex_color("#12345"), None);
-    }
-
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(label: &str) -> Self {
-            use std::sync::atomic::{AtomicU64, Ordering};
-            static COUNTER: AtomicU64 = AtomicU64::new(0);
-            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "labbar-theme-test-{}-{}-{label}",
-                std::process::id(),
-                id
-            ));
-            std::fs::create_dir_all(&path).expect("create temp dir");
-            Self(path)
+        for bad in ["", "#", "#12345", "#123456789", "+12345", "#ff7f6é", "ééé"] {
+            assert_eq!(parse_hex_color(bad), None, "{bad}");
         }
-
-        fn path(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
+        let color = RgbaColor::rgba(1, 2, 3, 0xab);
+        assert_eq!(parse_hex_color(&String::from(color)), Some(color));
     }
 
     #[test]
-    fn load_from_path_missing_returns_default() {
-        let dir = TempDir::new("missing");
-        let missing = dir.path().join("does-not-exist.toml");
-        assert_eq!(Theme::load_from_path(&missing), Theme::default());
+    fn missing_file_is_fine_but_an_unreadable_one_is_reported() {
+        let dir = std::env::temp_dir();
+        let missing = dir.join(format!("labbar-no-such-theme-{}.toml", std::process::id()));
+        assert_eq!(Theme::load_from_path(&missing), Default::default());
+
+        let (theme, problems) = Theme::load_from_path(&dir);
+        assert_eq!(theme, Theme::default());
+        assert_eq!(problems.len(), 1);
     }
 
     #[test]
-    fn load_from_path_partial_overrides_preserve_defaults() {
-        let dir = TempDir::new("partial");
-        let file = dir.path().join("theme.toml");
-        std::fs::write(
-            &file,
+    fn overrides_keep_the_other_defaults() {
+        let (theme, problems) = Theme::parse(
             r##"
 [colors]
 accent = "#aabbcc"
 
 [bar]
 height = 42
+pill_radius = 4
 
 [scripts]
 osd = "~/bin/my-osd.sh"
 "##,
-        )
-        .expect("write partial theme");
-
-        let loaded = Theme::load_from_path(&file);
+        );
         let mut expected = Theme::default();
-        expected.colors.accent = "#aabbcc".to_owned();
+        expected.colors.accent = RgbaColor::rgb(0xaa, 0xbb, 0xcc);
         expected.bar.height = 42;
+        expected.bar.pill_radius = 4.0;
         expected.scripts.osd = "~/bin/my-osd.sh".to_owned();
-        assert_eq!(loaded, expected);
-        assert_eq!(loaded.exclusive_zone(), 48);
-        assert_eq!(loaded.colors.bg_color(), Theme::default().colors.bg_color());
+        assert_eq!(theme, expected);
+        assert_eq!(theme.exclusive_zone(), 48);
+        assert_eq!(problems, [""; 0]);
     }
 
     #[test]
-    fn load_from_path_malformed_falls_back_to_default() {
-        let dir = TempDir::new("malformed");
-        let file = dir.path().join("theme.toml");
-        std::fs::write(&file, "[colors\naccent = \"#ff0000").expect("write malformed theme");
-        assert_eq!(Theme::load_from_path(&file), Theme::default());
+    fn a_mistake_is_reported_and_only_affects_its_own_setting() {
+        let (theme, problems) = Theme::parse(
+            r##"
+[colors]
+accent = "#ff7f6é"
+fg = "#ffffff"
+backgroud = "#000000"
 
-        // Type mismatch should also fall back safely without panicking.
-        std::fs::write(&file, "[bar]\nheight = \"tall\"\n").expect("write wrong-type theme");
-        assert_eq!(Theme::load_from_path(&file), Theme::default());
+[bar]
+height = "tall"
+margin_x = 4
+
+[colours]
+bg = "#000000"
+"##,
+        );
+        let mut expected = Theme::default();
+        expected.colors.fg = RgbaColor::rgb(0xff, 0xff, 0xff);
+        expected.bar.margin_x = 4;
+        assert_eq!(theme, expected);
+
+        assert_eq!(problems.len(), 4, "{problems:?}");
+        for part in [
+            "`colors.accent`: \"#ff7f6é\" is not a color",
+            "`colors.backgroud` does not exist",
+            "`bar.height`: ",
+            "`colours` is not a section",
+        ] {
+            assert!(
+                problems.iter().any(|problem| problem.starts_with(part)),
+                "{part} in {problems:?}"
+            );
+        }
     }
 
     #[test]
-    fn load_from_path_directory_falls_back_to_default() {
-        let dir = TempDir::new("isdir");
-        assert_eq!(Theme::load_from_path(dir.path()), Theme::default());
+    fn broken_toml_is_reported_with_its_place() {
+        let (theme, problems) = Theme::parse("[colors\naccent = \"#ff0000\"");
+        assert_eq!(theme, Theme::default());
+        assert_eq!(problems.len(), 1);
+        assert!(problems[0].contains("line 1"), "{problems:?}");
     }
 
     #[test]
@@ -471,18 +444,5 @@ osd = "~/bin/my-osd.sh"
             expand_tilde_with_home("~bob/bin/osd.sh", Some("/home/alice")),
             "~bob/bin/osd.sh"
         );
-    }
-
-    #[test]
-    fn scripts_config_expanded_matches_expand_tilde() {
-        let scripts = ScriptsConfig::default();
-        let expanded = scripts.expanded();
-        assert_eq!(expanded.launcher, expand_tilde(&scripts.launcher));
-        assert_eq!(expanded.notifications, expand_tilde(&scripts.notifications));
-        assert_eq!(expanded.osd, expand_tilde(&scripts.osd));
-        assert_eq!(expanded.screenshot, expand_tilde(&scripts.screenshot));
-        assert_eq!(expanded.scale, expand_tilde(&scripts.scale));
-        assert_eq!(expanded.keybinds, expand_tilde(&scripts.keybinds));
-        assert_eq!(expanded.lock, expand_tilde(&scripts.lock));
     }
 }

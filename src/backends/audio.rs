@@ -1,14 +1,24 @@
-use std::io::ErrorKind;
-use std::process::Stdio;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
-use tokio::process::Command;
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 
-use crate::backends::{AudioBackend, AudioNode, AudioState, BackendError, BackendEvent, BoxFuture};
+use super::{AudioNode, AudioState, BackendError, BackendEvent};
+use crate::scripts::output_of;
+use crate::state::clamp_unit;
 
 const DEFAULT_SINK: &str = "@DEFAULT_AUDIO_SINK@";
 const DEFAULT_SOURCE: &str = "@DEFAULT_AUDIO_SOURCE@";
+
+/// Pauses between attempts to read the state at startup, about a minute in all.
+const STARTUP_RETRY_DELAYS: [Duration; 6] = [
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+    Duration::from_secs(8),
+    Duration::from_secs(15),
+    Duration::from_secs(30),
+];
 
 /// Volume changes waiting for the running `wpctl` call to finish.
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
@@ -49,104 +59,89 @@ impl PendingVolume {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq)]
 struct PendingVolumes {
     sink: PendingVolume,
     source: PendingVolume,
 }
 
-/// Audio backend wrapping the `wpctl` CLI (PipeWire / WirePlumber).
+/// Audio through the `wpctl` command of WirePlumber.
 ///
-/// Event-driven only: runs short-lived `wpctl` subprocesses on explicit refreshes
-/// or mutations, with zero background polling loops or listener daemons.
+/// Each action runs a short-lived `wpctl`, and nothing runs in between.
 ///
-/// `wpctl` calls run one at a time in request order. Volume changes that arrive meanwhile are
-/// merged, so a slow `wpctl` can neither fall behind a drag nor apply an old value last.
-#[derive(Debug, Clone, Default)]
-pub struct WpctlAudioBackend {
-    event_tx: Option<mpsc::UnboundedSender<BackendEvent>>,
+/// The calls run one at a time in request order. Volume changes that arrive meanwhile are merged,
+/// so a slow `wpctl` can neither fall behind a drag nor apply an old value last.
+#[derive(Debug, Clone)]
+pub struct WpctlAudio {
+    events: mpsc::UnboundedSender<BackendEvent>,
     pending: Arc<Mutex<PendingVolumes>>,
     running: Arc<AsyncMutex<()>>,
 }
 
-impl WpctlAudioBackend {
-    /// Creates a new `wpctl` audio backend, optionally emitting
-    /// [`BackendEvent::AudioUpdated`] after every refresh or mutation.
-    pub fn new(event_tx: Option<mpsc::UnboundedSender<BackendEvent>>) -> Self {
+impl WpctlAudio {
+    pub fn new(events: mpsc::UnboundedSender<BackendEvent>) -> Self {
         Self {
-            event_tx,
-            ..Self::default()
+            events,
+            pending: Arc::default(),
+            running: Arc::default(),
         }
     }
 
-    fn emit_updated(&self, state: &AudioState) {
-        if let Some(tx) = &self.event_tx {
-            let _ = tx.send(BackendEvent::AudioUpdated(state.clone()));
-        }
-    }
-
-    async fn refresh_inner(&self) -> AudioState {
-        let status_output = match run_wpctl_query(&["status"]).await {
-            Ok(Some(output)) => output,
-            Ok(None) | Err(_) => {
-                let unavailable = AudioState {
-                    available: false,
-                    ..Default::default()
-                };
-                self.emit_updated(&unavailable);
-                return unavailable;
-            }
-        };
-
-        let (sinks, sources) = parse_wpctl_status(&status_output);
-        let (sink_res, source_res) = tokio::join!(
-            run_wpctl_query(&["get-volume", DEFAULT_SINK]),
-            run_wpctl_query(&["get-volume", DEFAULT_SOURCE]),
-        );
-
-        let (sink_vol_out, source_vol_out) = match (sink_res, source_res) {
-            (Ok(sink), Ok(source)) => (sink, source),
-            _ => {
-                let unavailable = AudioState {
-                    available: false,
-                    ..Default::default()
-                };
-                self.emit_updated(&unavailable);
-                return unavailable;
-            }
-        };
-
-        let (sink_volume, sink_muted) = sink_vol_out
-            .as_deref()
-            .and_then(parse_wpctl_volume)
-            .unwrap_or((0.0, false));
-        let (source_volume, source_muted) = source_vol_out
-            .as_deref()
-            .and_then(parse_wpctl_volume)
-            .unwrap_or((0.0, false));
-
-        let state = AudioState {
-            available: true,
-            sink_volume,
-            sink_muted,
-            sinks,
-            source_volume,
-            source_muted,
-            sources,
-        };
-        self.emit_updated(&state);
-        state
-    }
-
-    fn with_pending<T>(&self, f: impl FnOnce(&mut PendingVolumes) -> T) -> T {
-        f(&mut self.pending.lock().unwrap_or_else(|e| e.into_inner()))
-    }
-
-    async fn mutate_and_refresh(&self, args: &[&str]) -> Result<(), BackendError> {
+    /// Reads the current state and sends it as [`BackendEvent::AudioUpdated`].
+    pub async fn refresh(&self) -> Result<(), BackendError> {
         let _running = self.running.lock().await;
-        let result = run_wpctl_mutation(args).await;
-        self.refresh_inner().await;
-        result
+        self.read_state().await.map(|_| ())
+    }
+
+    /// Reads the state at startup, when PipeWire may still be starting itself or its devices.
+    pub async fn refresh_until_ready(&self) -> Result<(), BackendError> {
+        for delay in STARTUP_RETRY_DELAYS {
+            let state = {
+                let _running = self.running.lock().await;
+                self.read_state().await
+            };
+            match state {
+                Ok(state) if !state.sinks.is_empty() => return Ok(()),
+                Err(err @ BackendError::Unavailable(_)) => return Err(err),
+                Ok(_) => log::debug!("no audio outputs yet"),
+                Err(err) => log::debug!("audio is not ready yet: {err}"),
+            }
+            tokio::time::sleep(delay).await;
+        }
+        self.refresh().await
+    }
+
+    pub async fn set_sink_volume(&self, volume: f32) -> Result<(), BackendError> {
+        self.change_volume(|pending| pending.sink.set(volume)).await
+    }
+
+    pub async fn adjust_sink_volume(&self, delta: f32) -> Result<(), BackendError> {
+        self.change_volume(|pending| pending.sink.adjust(delta))
+            .await
+    }
+
+    pub async fn set_source_volume(&self, volume: f32) -> Result<(), BackendError> {
+        self.change_volume(|pending| pending.source.set(volume))
+            .await
+    }
+
+    pub async fn toggle_sink_mute(&self) -> Result<(), BackendError> {
+        self.change(&["set-mute", DEFAULT_SINK, "toggle"]).await
+    }
+
+    pub async fn toggle_source_mute(&self) -> Result<(), BackendError> {
+        self.change(&["set-mute", DEFAULT_SOURCE, "toggle"]).await
+    }
+
+    /// Makes a sink or source the default one of its kind.
+    pub async fn set_default(&self, node_id: u32) -> Result<(), BackendError> {
+        self.change(&["set-default", &node_id.to_string()]).await
+    }
+
+    async fn change(&self, args: &[&str]) -> Result<(), BackendError> {
+        let _running = self.running.lock().await;
+        let result = wpctl(args).await.map(|_| ());
+        result.and(self.read_state().await.map(|_| ()))
     }
 
     /// Queues a volume change and applies everything queued once earlier `wpctl` calls are done.
@@ -154,10 +149,13 @@ impl WpctlAudioBackend {
         &self,
         change: impl FnOnce(&mut PendingVolumes),
     ) -> Result<(), BackendError> {
-        self.with_pending(change);
+        change(&mut self.pending());
         let _running = self.running.lock().await;
 
-        let (sink, source) = self.with_pending(|p| (p.sink.take_arg(), p.source.take_arg()));
+        let (sink, source) = {
+            let mut pending = self.pending();
+            (pending.sink.take_arg(), pending.source.take_arg())
+        };
         if sink.is_none() && source.is_none() {
             return Ok(()); // Merged into a request that already ran.
         }
@@ -165,137 +163,57 @@ impl WpctlAudioBackend {
         let mut result = Ok(());
         for (node, arg) in [(DEFAULT_SINK, sink), (DEFAULT_SOURCE, source)] {
             if let Some(arg) = arg {
-                result =
-                    result.and(run_wpctl_mutation(&["set-volume", "-l", "1.0", node, &arg]).await);
+                let changed = wpctl(&["set-volume", "-l", "1.0", node, &arg]).await;
+                result = result.and(changed.map(|_| ()));
             }
         }
 
-        // A newer change is already waiting and refreshes after it is applied.
-        let superseded = self.with_pending(|p| {
-            p.sink != PendingVolume::default() || p.source != PendingVolume::default()
-        });
-        if !superseded {
-            self.refresh_inner().await;
+        // Otherwise a newer change is already waiting, and refreshes after it is applied.
+        let is_latest = *self.pending() == PendingVolumes::default();
+        if is_latest {
+            result = result.and(self.read_state().await.map(|_| ()));
         }
         result
     }
-}
 
-impl AudioBackend for WpctlAudioBackend {
-    fn refresh(&self) -> BoxFuture<'_, Result<AudioState, BackendError>> {
-        Box::pin(async move {
-            let _running = self.running.lock().await;
-            Ok(self.refresh_inner().await)
-        })
+    fn pending(&self) -> MutexGuard<'_, PendingVolumes> {
+        self.pending.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn set_sink_volume(&self, volume: f32) -> BoxFuture<'_, Result<(), BackendError>> {
-        Box::pin(self.change_volume(move |pending| pending.sink.set(volume)))
-    }
-
-    fn adjust_sink_volume(&self, delta: f32) -> BoxFuture<'_, Result<(), BackendError>> {
-        Box::pin(self.change_volume(move |pending| pending.sink.adjust(delta)))
-    }
-
-    fn toggle_sink_mute(&self) -> BoxFuture<'_, Result<(), BackendError>> {
-        Box::pin(async move {
-            self.mutate_and_refresh(&["set-mute", DEFAULT_SINK, "toggle"])
-                .await
-        })
-    }
-
-    fn set_default_sink(&self, node_id: u32) -> BoxFuture<'_, Result<(), BackendError>> {
-        let id = node_id.to_string();
-        Box::pin(async move { self.mutate_and_refresh(&["set-default", &id]).await })
-    }
-
-    fn set_source_volume(&self, volume: f32) -> BoxFuture<'_, Result<(), BackendError>> {
-        Box::pin(self.change_volume(move |pending| pending.source.set(volume)))
-    }
-
-    fn toggle_source_mute(&self) -> BoxFuture<'_, Result<(), BackendError>> {
-        Box::pin(async move {
-            self.mutate_and_refresh(&["set-mute", DEFAULT_SOURCE, "toggle"])
-                .await
-        })
-    }
-
-    fn set_default_source(&self, node_id: u32) -> BoxFuture<'_, Result<(), BackendError>> {
-        let id = node_id.to_string();
-        Box::pin(async move { self.mutate_and_refresh(&["set-default", &id]).await })
+    async fn read_state(&self) -> Result<AudioState, BackendError> {
+        let state = read_state().await;
+        let sent = state.as_ref().cloned().unwrap_or_default();
+        let _ = self.events.send(BackendEvent::AudioUpdated(sent));
+        state
     }
 }
 
-/// Runs a `wpctl` query command.
-///
-/// - Returns `Err(())` when `wpctl` is missing or cannot be spawned.
-/// - Returns `Ok(None)` when `wpctl` exits with a non-zero status (e.g., no default source).
-/// - Returns `Ok(Some(stdout))` on success.
-async fn run_wpctl_query(args: &[&str]) -> Result<Option<String>, ()> {
-    let output = match Command::new("wpctl")
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .await
-    {
-        Ok(output) => output,
-        Err(err) if err.kind() == ErrorKind::NotFound => {
-            log::debug!("wpctl not found; audio backend unavailable");
-            return Err(());
-        }
-        Err(err) => {
-            log::warn!("failed to run `wpctl {}`: {err}", args.join(" "));
-            return Err(());
-        }
+async fn read_state() -> Result<AudioState, BackendError> {
+    let (sinks, sources) = parse_wpctl_status(&wpctl(&["status"]).await?);
+    // Without a default device there is no volume to read, which is not an error.
+    let volume = async |node| {
+        let output = wpctl(&["get-volume", node]).await.unwrap_or_default();
+        parse_wpctl_volume(&output).unwrap_or((0.0, false))
     };
-
-    if !output.status.success() {
-        log::debug!(
-            "`wpctl {}` exited with status {}",
-            args.join(" "),
-            output.status
-        );
-        return Ok(None);
-    }
-
-    Ok(Some(String::from_utf8_lossy(&output.stdout).into_owned()))
+    let ((sink_volume, sink_muted), (source_volume, source_muted)) =
+        tokio::join!(volume(DEFAULT_SINK), volume(DEFAULT_SOURCE));
+    Ok(AudioState {
+        available: true,
+        sink_volume,
+        sink_muted,
+        sinks,
+        source_volume,
+        source_muted,
+        sources,
+    })
 }
 
-async fn run_wpctl_mutation(args: &[&str]) -> Result<(), BackendError> {
-    let status = Command::new("wpctl")
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .await
-        .map_err(|err| {
-            if err.kind() == ErrorKind::NotFound {
-                BackendError::Unavailable("wpctl not found".into())
-            } else {
-                BackendError::Io(err)
-            }
-        })?;
-
-    if !status.success() {
-        return Err(BackendError::Command(format!(
-            "wpctl {} exited with status {status}",
-            args.join(" ")
-        )));
-    }
-
-    Ok(())
+async fn wpctl(args: &[&str]) -> Result<String, BackendError> {
+    output_of("wpctl", args).await
 }
 
 fn format_volume_arg(volume: f32) -> String {
-    let clamped = if volume.is_nan() {
-        0.0
-    } else {
-        volume.clamp(0.0, 1.0)
-    };
-    format!("{clamped:.2}")
+    format!("{:.2}", clamp_unit(volume))
 }
 
 fn format_delta_arg(delta: f32) -> Option<String> {
@@ -324,7 +242,7 @@ fn is_tree_prefix_char(c: char) -> bool {
 /// Ignores `Video`, `Settings`, `Streams`, `Filters`, `Devices`, and endpoint subsections.
 /// Strips Unicode box-drawing prefixes (`│`, `├`, `└`, `─`), detects the `*` default marker,
 /// extracts the numeric node ID, and strips trailing `[vol: ...]` metadata from node names.
-pub fn parse_wpctl_status(output: &str) -> (Vec<AudioNode>, Vec<AudioNode>) {
+fn parse_wpctl_status(output: &str) -> (Vec<AudioNode>, Vec<AudioNode>) {
     let mut sinks = Vec::new();
     let mut sources = Vec::new();
     let mut in_audio = false;
@@ -415,7 +333,7 @@ fn strip_vol_suffix(raw: &str) -> &str {
 /// Parses `wpctl get-volume` output into `Some((normalized_volume, is_muted))`.
 ///
 /// Clamps volume to `0.0..=1.0` and rejects empty, non-finite, or malformed inputs.
-pub fn parse_wpctl_volume(output: &str) -> Option<(f32, bool)> {
+fn parse_wpctl_volume(output: &str) -> Option<(f32, bool)> {
     let rest = output.trim().strip_prefix("Volume:")?.trim_start();
     let mut parts = rest.split_whitespace();
     let raw_value: f32 = parts.next()?.parse().ok()?;
@@ -705,9 +623,8 @@ Audio
     #[tokio::test]
     async fn adjust_sink_volume_zero_delta_is_noop() {
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let backend = WpctlAudioBackend::new(Some(tx));
-        let _: &dyn AudioBackend = &backend;
-        backend.adjust_sink_volume(0.0).await.unwrap();
+        let audio = WpctlAudio::new(tx);
+        audio.adjust_sink_volume(0.0).await.unwrap();
         assert!(rx.try_recv().is_err());
     }
 

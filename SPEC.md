@@ -11,22 +11,25 @@
 ## 1. Core Architectural Constraints
 
 1. **Strictly CPU-Rendered (`wl_shm`):** Do **not** use `wgpu`, `egui`, `iced`, `slint` (wgpu), or `gtk4-rs`. Initializing an OpenGL/Vulkan context via Mesa/AGX on Apple Silicon pulls ~50–100+ MB of shader compiler libraries into RAM. All rendering must use `tiny-skia` + `cosmic-text` + `resvg` into `wl_shm` pixel buffers.
-2. **Strict Dirty-Flag Rendering (Battery Rule):** `labbar` must be 100% event-driven and sleep at **0% CPU** on `epoll` when idle. Only call `render()` and `commit()` when visible state actually changes (Wayland event, D-Bus signal, pointer hover/drag, `SIGUSR1`, netlink power uevent, or clock minute boundary). Draw each surface at most once per compositor frame by requesting a single `wl_surface::frame` callback with each commit. **Never** run an unconditional 60 Hz `wl_surface::frame` loop, and schedule the clock timer strictly on the next minute boundary rather than polling every second.
+2. **Strict Dirty-Flag Rendering (Battery Rule):** `labbar` must be 100% event-driven and sleep at **0% CPU** on `epoll` when idle. Only call `render()` and `commit()` when visible state actually changes (Wayland event, D-Bus signal, pointer hover/drag, `SIGUSR1`, netlink power uevent, or clock minute boundary). Draw each surface at most once per compositor frame by requesting a single `wl_surface::frame` callback with each commit. **Never** run an unconditional 60 Hz `wl_surface::frame` loop, and wake for the clock strictly on the next minute boundary rather than polling every second. The timer follows the wall clock (`timerfd` with `CLOCK_REALTIME`), so it is also right after suspend or when the clock is set.
 3. **Zero-Idle Popup Buffers:** When a popover (`xdg_popup`) closes, destroy the `xdg_popup` surface and drop its dedicated `wl_shm` pixel buffer immediately. Idle memory is limited to the thin top-bar buffer and a bounded icon cache (~10–20 MB total).
-4. **No Custom Text-Input Widget (v1):** Build clickable rows, toggle pills, and drag sliders natively. For entering a new Wi-Fi password, dismiss the active popover first, then spawn `fuzzel --dmenu --password --prompt "Password: "` and pass the result to `iwd`.
+4. **No Custom Text-Input Widget (v1):** Build clickable rows, toggle pills, and drag sliders natively. For entering a new Wi-Fi password, dismiss the active popover first, then spawn `fuzzel --dmenu --password --prompt "Password (<ssid>): "` and pass the result to `iwd`. Close the prompt when `iwd` stops waiting for the answer or another prompt opens.
 5. **Alpine-First with Removable Fedora Test Shim:** Target `iwd` (`net.connman.iwd`) and `org.freedesktop.login1` (`elogind` / `systemd-logind`) directly. Because `systemd-logind` and `elogind` share the exact same `org.freedesktop.login1` D-Bus API, **only** Wi-Fi differs during Fedora testing. Quarantine the temporary `NetworkManager` fallback in `src/backends/wifi_nm.rs` gated behind `#[cfg(feature = "fedora-test")]` so it can be cleanly deleted after Alpine migration.
+
+6. **Failures Are Visible:** When something the user asked for fails, say why in plain words: in the popover it belongs to if that is open, otherwise as a desktop notification. Failures of things labbar does by itself, or many times a second during a drag, only go to the log. Backends never block the bar: their state arrives as events once it is known, and a service may start, stop or restart at any time.
 
 ---
 
 ## 2. Rust Stack & Build Profile
 
-* **MSRV:** Rust `1.86.0+` (required by `smithay-client-toolkit` `0.21.1`).
+* **MSRV:** Rust `1.89+` (required by `zbus` `6.8` and `resvg` `0.51`).
 * **`Cargo.toml` features & release profile:**
 
 ```toml
 [features]
 default = []
-fedora-test = [] # Temporary Phase 1 NetworkManager backend; delete after Alpine migration
+# Wi-Fi through NetworkManager instead of iwd, for testing on Fedora. Temporary: delete after the move to Alpine.
+fedora-test = []
 
 [profile.release]
 opt-level = "z"
@@ -51,7 +54,7 @@ panic = "abort"
    * Bind `ext_workspace_manager_v1`, track workspace names (`1`, `2`, `3`, `4`) and active/urgent states. Stage updates and publish on `done`.
    * Left-click on a workspace pill calls `workspace.activate()` + `manager.commit()`.
 3. **Clickable App-Icon Taskbar (`zwlr_foreign_toplevel_manager_v1`):**
-   * Track open toplevels (`app_id`, `title`, `state` including `activated`/`minimized`). Stage updates and publish on `done`.
+   * Track open toplevels (`app_id`, `state` including `activated`/`minimized`). Stage updates and publish on `done`.
    * Resolve `app_id` → `.desktop` icon path once and cache the rasterized `tiny-skia::Pixmap` at `18×18` logical px (scaled to buffer scale, bounded LRU cache).
    * **Workspace of a window:** No protocol reports it, so it is inferred. A window opens on the current workspace, and the focused window is on the current workspace. The pair is read only after a `wl_display.sync` round trip, because the workspace and window reports can arrive separately, and never while a popover holds the keyboard. Windows already open at startup have no workspace until they are focused.
    * **Left-click:** Toggle focus/minimize (`set_minimized` if already active, else `unset_minimized` + `activate`).
@@ -89,7 +92,7 @@ panic = "abort"
 * **Popovers:** Solid `#16161e` background, `1px solid #2a2c3a` border, `10px` corner radius, `#2a2c3a` row hover, **coral (`#ff7f6b`)** slider fills and active toggle pills.
 
 ### Optional `~/.config/labbar/theme.toml`
-Loaded on startup (falling back to compiled-in defaults above) so colors, bar height, margins, radius, font size, and `[scripts]` paths can be tweaked without recompiling.
+Loaded on startup (falling back to compiled-in defaults above) so colors, bar height, margins, radius, font size, and `[scripts]` paths can be tweaked without recompiling. Settings apply one by one, so a mistake only affects itself. Unknown keys and invalid values are listed in a notification.
 
 ---
 
@@ -118,16 +121,16 @@ Loaded on startup (falling back to compiled-in defaults above) so colors, bar he
 
 ### Popover Specifications
 1. **Wi-Fi Popover:**
-   * **Backend:** `net.connman.iwd` over system D-Bus (default). Temporary `#[cfg(feature = "fedora-test")]` `NetworkManager` backend for Phase 1 testing.
-   * **UI:** Header with coral Wi-Fi toggle pill + Scan button; scrollable network list (SSID, lock icon, signal bars, connected checkmark). Unknown secured networks dismiss the popup, spawn `fuzzel --dmenu --password`, and pass the passphrase to `iwd` Agent.
+   * **Backend:** `net.connman.iwd` over system D-Bus (default). Temporary `#[cfg(feature = "fedora-test")]` `NetworkManager` backend for testing on Fedora.
+   * **UI:** Header with coral Wi-Fi toggle pill + Scan button; scrollable network list (SSID, lock icon, signal bars, connected checkmark). New networks with a password dismiss the popup, spawn `fuzzel --dmenu --password`, and pass the passphrase to `iwd` Agent. The agent is only registered while labbar connects. Enterprise (802.1X) networks need a profile made outside labbar.
 2. **Bluetooth Popover:**
    * **Backend:** `org.bluez` over system D-Bus (`Adapter1`, `Device1`, `Battery1`). The built-in `Agent1` approves only the device the user is pairing or connecting, plus services of trusted devices, and rejects everything else.
-   * **UI:** Header with coral Bluetooth toggle pill + Scan toggle (stops discovery automatically on close); paired devices list (name, connected state, battery % if exposed); discovered devices section for one-click pair + connect.
+   * **UI:** Header with coral Bluetooth toggle pill + Scan toggle (stops discovery automatically on close and after 30 seconds); paired devices list (name, connected state, battery % if exposed); discovered devices section for one-click pair + connect.
 3. **Audio Popover:**
    * **Backend:** `wpctl` CLI wrapper (refreshes on startup, bar scroll/mute, popover open/actions, or `SIGUSR1`).
    * **UI:** Coral output volume drag slider + mute toggle; selectable output sinks list; input mic drag slider + mute toggle + source selector.
 4. **Control Center Popover:**
-   * **Display & Keyboard Brightness:** Coral drag sliders reading `/sys/class/backlight/*` and `/sys/class/leds/*kbd_backlight*`, writing via `org.freedesktop.login1.Session.SetBrightness` (no root/polkit required).
+   * **Display & Keyboard Brightness:** Coral drag sliders reading `/sys/class/backlight/*` and `/sys/class/leds/*kbd_backlight*`, writing via `org.freedesktop.login1.Session.SetBrightness` (no root/polkit required). The display never goes below 1%.
    * **Battery Card:** Reads `/sys/class/power_supply/*` directly (`capacity`, `status`, `energy_now`/`power_now` or `charge_now`/`current_now` + `voltage_now`) for percentage, wattage, and time remaining—zero `upower` dependency. Instant plug/unplug via `NETLINK_KOBJECT_UEVENT` + refresh on minute boundary.
    * **Show apps:** Two-segment switch between the taskbar views **All desktops** and **This desktop**, saved in `~/.local/state/labbar/settings.toml`. Hidden if the compositor has no workspaces.
    * **Quick Action Grid:** Do Not Disturb toggle (`makoctl`), Screenshot (`screenshot.sh`), Display Scale (`scale.sh`), Keybinds (`keybinds.sh`), Lock (`lock.sh`), Suspend (immediate), Reboot & Power Off (two-step `"Confirm?"` 3-second inline confirm via `org.freedesktop.login1.Manager`).

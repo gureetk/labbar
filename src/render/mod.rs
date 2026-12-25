@@ -20,11 +20,10 @@ pub fn blit_pixmap_to_argb8888(pixmap: &Pixmap, dst: &mut [u8]) {
         dst.len(),
         src.len()
     );
-    for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
-        d[0] = s[2]; // B
-        d[1] = s[1]; // G
-        d[2] = s[0]; // R
-        d[3] = s[3]; // A
+    let (src, _) = src.as_chunks::<4>();
+    let (dst, _) = dst.as_chunks_mut::<4>();
+    for (&[r, g, b, a], out) in src.iter().zip(dst) {
+        *out = [b, g, r, a];
     }
 }
 

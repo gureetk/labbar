@@ -84,23 +84,23 @@ pub fn clear_bar_hover(app: &mut AppState) -> bool {
 }
 
 /// Selects the Font Awesome speaker glyph and semantic color for the bar Volume item.
-pub fn volume_visual(volume: f32, muted: bool, colors: &ColorPalette) -> (&'static str, RgbaColor) {
+fn volume_visual(volume: f32, muted: bool, colors: &ColorPalette) -> (&'static str, RgbaColor) {
     if muted || !volume.is_finite() || volume <= 0.005 {
-        (ICON_VOLUME_MUTE, colors.muted_color())
+        (ICON_VOLUME_MUTE, colors.muted)
     } else if volume < 0.5 {
-        (ICON_VOLUME_LOW, colors.fg_color())
+        (ICON_VOLUME_LOW, colors.fg)
     } else {
-        (ICON_VOLUME_HIGH, colors.fg_color())
+        (ICON_VOLUME_HIGH, colors.fg)
     }
 }
 
 /// Selects the 5-level Font Awesome battery glyph, semantic color, and optional percentage label.
-pub fn battery_visual(
+fn battery_visual(
     battery: Option<&BatteryState>,
     colors: &ColorPalette,
 ) -> (&'static str, RgbaColor, Option<String>) {
     let Some(bat) = battery else {
-        return (ICON_BATTERY_FULL, colors.muted_color(), None);
+        return (ICON_BATTERY_FULL, colors.muted, None);
     };
     let pct = bat.percent.min(100);
     let icon = match pct {
@@ -111,11 +111,11 @@ pub fn battery_visual(
         _ => ICON_BATTERY_FULL,
     };
     let color = match bat.status {
-        BatteryStatus::Charging | BatteryStatus::Full => colors.green_color(),
-        BatteryStatus::Discharging if pct <= 10 => colors.red_color(),
-        BatteryStatus::Discharging if pct <= 20 => colors.amber_color(),
+        BatteryStatus::Charging | BatteryStatus::Full => colors.green,
+        BatteryStatus::Discharging if pct <= 10 => colors.red,
+        BatteryStatus::Discharging if pct <= 20 => colors.amber,
         BatteryStatus::Discharging | BatteryStatus::NotCharging | BatteryStatus::Unknown => {
-            colors.fg_color()
+            colors.fg
         }
     };
     (icon, color, Some(format!("{pct}%")))
@@ -188,6 +188,56 @@ fn taskbar_groups<'e, 'a>(
     entries.chunk_by(|a, b| a.workspace.map(|ws| ws.id) == b.workspace.map(|ws| ws.id))
 }
 
+/// One item of the status cluster on the right of the bar.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StatusItem {
+    target: BarHitTarget,
+    glyph: &'static str,
+    /// Whether the glyph is in the brand icon font.
+    brand: bool,
+    color: RgbaColor,
+    label: Option<String>,
+}
+
+/// What the status cluster shows. The bar only needs redrawing when this changes.
+pub fn status_items(state: &AppState) -> [StatusItem; 4] {
+    let colors = &state.theme.colors;
+    let on_off_color = |on: bool| {
+        if on { colors.fg } else { colors.muted }
+    };
+    let wifi_on = state.wifi.powered && state.wifi.connected_ssid.is_some();
+    let bluetooth_on =
+        state.bluetooth.powered && state.bluetooth.paired.iter().any(|device| device.connected);
+    let (volume_glyph, volume_color) =
+        volume_visual(state.audio.sink_volume, state.audio.sink_muted, colors);
+    let (battery_glyph, battery_color, battery_label) =
+        battery_visual(state.battery.as_ref(), colors);
+
+    let icon = |target, glyph, color| StatusItem {
+        target,
+        glyph,
+        brand: false,
+        color,
+        label: None,
+    };
+    [
+        icon(BarHitTarget::Wifi, ICON_WIFI, on_off_color(wifi_on)),
+        StatusItem {
+            brand: true,
+            ..icon(
+                BarHitTarget::Bluetooth,
+                ICON_BLUETOOTH,
+                on_off_color(bluetooth_on),
+            )
+        },
+        icon(BarHitTarget::Volume, volume_glyph, volume_color),
+        StatusItem {
+            label: battery_label,
+            ..icon(BarHitTarget::Battery, battery_glyph, battery_color)
+        },
+    ]
+}
+
 /// Renders the floating translucent dark pill top bar and returns updated hit regions.
 pub fn render_bar(
     pixmap: &mut PixmapMut<'_>,
@@ -197,526 +247,510 @@ pub fn render_bar(
     logical_width: u32,
     scale: f32,
 ) -> BarLayout {
-    let mut layout = BarLayout::default();
     if logical_width == 0 {
-        return layout;
+        return BarLayout::default();
     }
-    let scale = if scale.is_finite() {
-        scale.max(0.5)
-    } else {
-        1.0
-    };
-
-    let bar = &state.theme.bar;
-    let colors = &state.theme.colors;
-    let font = &state.theme.font;
-
-    let pill_y = bar.margin_top as f32;
-    let pill_h = bar.height as f32;
-    let inner_y = pill_y + ITEM_INSET_Y;
-    let inner_h = (pill_h - ITEM_INSET_Y * 2.0).max(1.0);
-    let pill_bg = colors.bg_color().with_alpha(bar.alpha);
-    let hover_bg = colors.hover_color();
-    let pad_x = bar.pill_padding_x as f32;
-    let gap = bar.pill_gap as f32;
-
-    // -----------------------------------------------------------------------
-    // Left Zone: Apps pill -> Workspaces pill -> Taskbar pill (when non-empty)
-    // -----------------------------------------------------------------------
-    let mut left_x = bar.margin_x as f32;
-
-    let apps_label = "Apps";
-    let (apps_icon_raw_w, _) =
-        text.measure_line(ICON_APPS_GRID, &font.icon_family, font.size, true, scale);
-    let apps_icon_w = apps_icon_raw_w.max(font.size);
-    let (apps_label_w, _) = text.measure_line(apps_label, &font.family, font.size, false, scale);
-    let apps_w = pad_x * 2.0 + apps_icon_w + APPS_ICON_TEXT_GAP + apps_label_w;
-    let apps_rect = Rect::new(left_x, pill_y, apps_w, pill_h);
-    let apps_bg = if state.hovered_bar_target == Some(BarHitTarget::Apps) {
-        hover_bg
-    } else {
-        pill_bg
-    };
-    fill_rounded_rect(pixmap, apps_rect, bar.pill_radius, apps_bg, scale);
-
-    let apps_icon_rect = Rect::new(left_x + pad_x, pill_y, apps_icon_w, pill_h);
-    text.draw_text_centered(
+    let mut painter = BarPainter {
         pixmap,
-        ICON_APPS_GRID,
-        apps_icon_rect,
-        &font.icon_family,
-        font.size,
-        true,
-        colors.fg_color(),
-        scale,
-    );
-    let apps_label_rect = Rect::new(
-        apps_icon_rect.x + apps_icon_rect.width + APPS_ICON_TEXT_GAP,
-        pill_y,
-        apps_label_w,
-        pill_h,
-    );
-    text.draw_text_centered(
-        pixmap,
-        apps_label,
-        apps_label_rect,
-        &font.family,
-        font.size,
-        false,
-        colors.fg_color(),
-        scale,
-    );
-    layout.regions.push((apps_rect, BarHitTarget::Apps));
-    left_x += apps_rect.width + gap;
+        text,
+        icons,
+        state,
+        scale: if scale.is_finite() {
+            scale.max(0.5)
+        } else {
+            1.0
+        },
+        layout: BarLayout::default(),
+    };
+    let width = logical_width as f32;
+    let gap = state.theme.bar.pill_gap as f32;
 
+    let mut left = state.theme.bar.margin_x as f32;
+    left += painter.apps(left) + gap;
     if !state.workspaces.is_empty() {
-        let ws_pad = bar.workspace_padding_x as f32;
-        let mut ws_widths = Vec::with_capacity(state.workspaces.len());
-        let mut total_items_w = 0.0_f32;
-        for ws in &state.workspaces {
-            let bold = ws.active || ws.urgent;
-            let (tw, _) = text.measure_line(&ws.name, &font.family, font.size, bold, scale);
-            let w = (tw + 12.0).max(WORKSPACE_MIN_WIDTH);
-            total_items_w += w;
-            ws_widths.push(w);
-        }
-        let gaps_w = ((state.workspaces.len().saturating_sub(1)) as f32) * WORKSPACE_ITEM_GAP;
-        let ws_pill = Rect::new(
-            left_x,
-            pill_y,
-            ws_pad * 2.0 + total_items_w + gaps_w,
-            pill_h,
-        );
-        fill_rounded_rect(pixmap, ws_pill, bar.pill_radius, pill_bg, scale);
+        left += painter.workspaces(left) + gap;
+    }
+    // The clock stays centered, so the taskbar gets what is left before it.
+    let clock = painter.clock_rect(width);
+    painter.taskbar(left, (clock.x - gap - left).max(0.0));
 
-        let mut wx = left_x + ws_pad;
-        for (ws, item_w) in state.workspaces.iter().zip(ws_widths) {
-            let item_rect = Rect::new(wx, inner_y, item_w, inner_h);
-            let target = BarHitTarget::Workspace(ws.id);
-            let is_hovered = state.hovered_bar_target.as_ref() == Some(&target);
-
-            let (bold, text_color) = if ws.active {
-                fill_rounded_rect(
-                    pixmap,
-                    item_rect,
-                    INNER_PILL_RADIUS,
-                    colors.accent_color(),
-                    scale,
-                );
-                (true, colors.bg_color())
-            } else if ws.urgent {
-                fill_rounded_rect(
-                    pixmap,
-                    item_rect,
-                    INNER_PILL_RADIUS,
-                    colors.red_color(),
-                    scale,
-                );
-                (true, colors.bg_color())
-            } else {
-                if is_hovered {
-                    fill_rounded_rect(pixmap, item_rect, INNER_PILL_RADIUS, hover_bg, scale);
-                }
-                (false, colors.muted_color())
-            };
-
-            text.draw_text_centered(
-                pixmap,
-                &ws.name,
-                item_rect,
-                &font.family,
-                font.size,
-                bold,
-                text_color,
-                scale,
-            );
-            layout.regions.push((item_rect, target));
-            wx += item_w + WORKSPACE_ITEM_GAP;
-        }
-        left_x += ws_pill.width + gap;
+    painter.clock(clock);
+    if state.dnd_active {
+        painter.do_not_disturb(clock.x + clock.width + gap);
     }
 
-    // Pre-compute the centered clock pill bounds so the left taskbar pill can cap cleanly
-    // before `clock_rect.x - gap` when many windows are open on narrow displays.
-    let (clock_tw, _) = text.measure_line(&state.clock_text, &font.family, font.size, false, scale);
-    let clock_w = clock_tw + pad_x * 2.0;
-    let clock_x = ((logical_width as f32 - clock_w) * 0.5).max(0.0);
-    let clock_rect = Rect::new(clock_x, pill_y, clock_w, pill_h);
+    let sliders = painter.sliders(width);
+    painter.status_cluster(sliders.x - gap);
 
-    let entries = taskbar_entries(state);
-    if !entries.is_empty() {
-        let tb_pad = bar.workspace_padding_x as f32;
-        let max_tb_w = (clock_rect.x - gap - left_x).max(0.0);
-        let total = entries.len();
+    painter.layout
+}
 
-        // Group names only help when several workspaces are on show.
-        let small_font_size = (font.size - 1.5).max(9.5);
-        let show_labels = state.settings.taskbar_view == TaskbarView::AllWorkspaces;
-        let label_widths: Vec<(u32, f32)> = state
+/// A text style in the bar.
+#[derive(Clone, Copy)]
+struct Style<'a> {
+    family: &'a str,
+    size: f32,
+    bold: bool,
+}
+
+/// The windows that fit in the taskbar, and the pill they need.
+#[derive(Default)]
+struct TaskbarFit<'a> {
+    visible: Vec<TaskbarEntry<'a>>,
+    /// Text and width of the "+3" badge for the windows that do not fit.
+    badge: Option<(String, f32)>,
+    width: f32,
+}
+
+/// Draws the parts of the bar and collects where they can be clicked.
+struct BarPainter<'a, 'p> {
+    pixmap: &'a mut PixmapMut<'p>,
+    text: &'a mut TextRenderer,
+    icons: &'a mut IconCache,
+    state: &'a AppState,
+    scale: f32,
+    layout: BarLayout,
+}
+
+impl<'a> BarPainter<'a, '_> {
+    fn colors(&self) -> &'a ColorPalette {
+        &self.state.theme.colors
+    }
+
+    fn label_style(&self, bold: bool) -> Style<'a> {
+        let font = &self.state.theme.font;
+        Style {
+            family: &font.family,
+            size: font.size,
+            bold,
+        }
+    }
+
+    fn small_label_style(&self, bold: bool) -> Style<'a> {
+        Style {
+            size: (self.state.theme.font.size - 1.5).max(9.5),
+            ..self.label_style(bold)
+        }
+    }
+
+    fn icon_style(&self) -> Style<'a> {
+        Style {
+            family: &self.state.theme.font.icon_family,
+            ..self.label_style(true)
+        }
+    }
+
+    fn text_width(&mut self, content: &str, style: Style<'_>) -> f32 {
+        let Style { family, size, bold } = style;
+        self.text
+            .measure_line(content, family, size, bold, self.scale)
+            .0
+    }
+
+    /// The width of an icon, which is at least as wide as it is tall.
+    fn icon_width(&mut self, glyph: &str, style: Style<'_>) -> f32 {
+        self.text_width(glyph, style).max(style.size)
+    }
+
+    fn draw_text(&mut self, content: &str, rect: Rect, style: Style<'_>, color: RgbaColor) {
+        let Style { family, size, bold } = style;
+        self.text.draw_text_centered(
+            self.pixmap,
+            content,
+            rect,
+            family,
+            size,
+            bold,
+            color,
+            self.scale,
+        );
+    }
+
+    fn fill(&mut self, rect: Rect, radius: f32, color: RgbaColor) {
+        fill_rounded_rect(self.pixmap, rect, radius, color, self.scale);
+    }
+
+    fn is_hovered(&self, target: BarHitTarget) -> bool {
+        self.state.hovered_bar_target == Some(target)
+    }
+
+    /// A rectangle from `x` to `x + width` over the full height of the pills.
+    fn pill_rect(&self, x: f32, width: f32) -> Rect {
+        let bar = &self.state.theme.bar;
+        Rect::new(x, bar.margin_top as f32, width, bar.height as f32)
+    }
+
+    /// A rectangle for an item inside a pill, with some space above and below.
+    fn item_rect(&self, x: f32, width: f32) -> Rect {
+        let pill = self.pill_rect(x, width);
+        Rect::new(
+            x,
+            pill.y + ITEM_INSET_Y,
+            width,
+            (pill.height - ITEM_INSET_Y * 2.0).max(1.0),
+        )
+    }
+
+    /// Draws the background of a pill that only holds other items.
+    fn pill(&mut self, rect: Rect) {
+        let bar = &self.state.theme.bar;
+        let color = self.colors().bg.with_alpha(bar.alpha);
+        self.fill(rect, bar.pill_radius, color);
+    }
+
+    /// Draws the background of a pill that can be clicked as a whole.
+    fn button_pill(&mut self, rect: Rect, target: BarHitTarget) {
+        if self.is_hovered(target) {
+            let radius = self.state.theme.bar.pill_radius;
+            self.fill(rect, radius, self.colors().hover);
+        } else {
+            self.pill(rect);
+        }
+        self.layout.regions.push((rect, target));
+    }
+
+    /// The width of a pill with a single icon.
+    fn icon_pill_width(&mut self, glyph: &str) -> f32 {
+        let bar = &self.state.theme.bar;
+        let icon_width = self.icon_width(glyph, self.icon_style());
+        (icon_width + bar.pill_padding_x as f32 * 2.0).max(bar.height as f32)
+    }
+
+    /// Draws the launcher button and returns its width.
+    fn apps(&mut self, x: f32) -> f32 {
+        const LABEL: &str = "Apps";
+        let pad_x = self.state.theme.bar.pill_padding_x as f32;
+        let color = self.colors().fg;
+        let label_style = self.label_style(false);
+        let icon_width = self.icon_width(ICON_APPS_GRID, self.icon_style());
+        let label_width = self.text_width(LABEL, label_style);
+        let width = pad_x * 2.0 + icon_width + APPS_ICON_TEXT_GAP + label_width;
+        self.button_pill(self.pill_rect(x, width), BarHitTarget::Apps);
+
+        let icon_x = x + pad_x;
+        let icon_rect = self.pill_rect(icon_x, icon_width);
+        self.draw_text(ICON_APPS_GRID, icon_rect, self.icon_style(), color);
+        let label_rect = self.pill_rect(icon_x + icon_width + APPS_ICON_TEXT_GAP, label_width);
+        self.draw_text(LABEL, label_rect, label_style, color);
+        width
+    }
+
+    /// Draws the workspace buttons and returns the width of their pill.
+    fn workspaces(&mut self, x: f32) -> f32 {
+        let state = self.state;
+        let colors = self.colors();
+        let pad_x = state.theme.bar.workspace_padding_x as f32;
+
+        let widths: Vec<f32> = state
             .workspaces
             .iter()
-            .filter(|_| show_labels)
             .map(|ws| {
-                let (w, _) =
-                    text.measure_line(&ws.name, &font.family, small_font_size, ws.active, scale);
-                (ws.id, w + TASKBAR_LABEL_PAD_X * 2.0)
+                let style = self.label_style(ws.active || ws.urgent);
+                (self.text_width(&ws.name, style) + 12.0).max(WORKSPACE_MIN_WIDTH)
             })
             .collect();
-        let label_width = |ws: Option<&WorkspaceInfo>| -> f32 {
-            ws.and_then(|ws| label_widths.iter().find(|(id, _)| *id == ws.id))
-                .map_or(0.0, |(_, w)| *w)
-        };
-        let items_width = |visible: &[TaskbarEntry]| -> f32 {
-            let groups_w: f32 = taskbar_groups(visible)
-                .map(|group| {
-                    label_width(group[0].workspace)
-                        + (group.len() as f32) * TASKBAR_ITEM_WIDTH
-                        + ((group.len() - 1) as f32) * TASKBAR_ITEM_GAP
-                })
-                .sum();
-            let group_gaps = taskbar_groups(visible).count().saturating_sub(1);
-            tb_pad * 2.0 + groups_w + (group_gaps as f32) * TASKBAR_GROUP_GAP
-        };
+        let gaps = widths.len().saturating_sub(1) as f32 * WORKSPACE_ITEM_GAP;
+        let pill_width = pad_x * 2.0 + widths.iter().sum::<f32>() + gaps;
+        self.pill(self.pill_rect(x, pill_width));
 
-        let (visible, overflow_badge, tb_w) = if items_width(&entries) <= max_tb_w {
-            let w = items_width(&entries);
-            (entries, None, w)
-        } else {
-            let mut chosen: Option<(Vec<TaskbarEntry>, String, f32, f32)> = None;
-            for slots in (1..total).rev() {
-                let visible = select_visible_entries(&entries, slots);
-                let badge = format!("+{}", total - slots);
-                let (bw, _) =
-                    text.measure_line(&badge, &font.family, small_font_size, false, scale);
-                let badge_w = bw + 6.0;
-                let candidate_w = items_width(&visible) + TASKBAR_ITEM_GAP + badge_w;
-                if candidate_w <= max_tb_w {
-                    chosen = Some((visible, badge, badge_w, candidate_w));
-                    break;
-                }
-            }
-            if let Some((visible, badge, badge_w, w)) = chosen {
-                (visible, Some((badge, badge_w)), w)
+        let mut item_x = x + pad_x;
+        for (ws, width) in state.workspaces.iter().zip(widths) {
+            let rect = self.item_rect(item_x, width);
+            let target = BarHitTarget::Workspace(ws.id);
+            let highlight = if ws.active {
+                Some(colors.accent)
+            } else if ws.urgent {
+                Some(colors.red)
             } else {
-                let single = select_visible_entries(&entries, 1);
-                let w = items_width(&single);
-                if w <= max_tb_w {
-                    (single, None, w)
-                } else {
-                    (Vec::new(), None, 0.0)
+                None
+            };
+            let text_color = if let Some(color) = highlight {
+                self.fill(rect, INNER_PILL_RADIUS, color);
+                colors.bg
+            } else {
+                if self.is_hovered(target) {
+                    self.fill(rect, INNER_PILL_RADIUS, colors.hover);
                 }
-            }
+                colors.muted
+            };
+            let style = self.label_style(highlight.is_some());
+            self.draw_text(&ws.name, rect, style, text_color);
+            self.layout.regions.push((rect, target));
+            item_x += width + WORKSPACE_ITEM_GAP;
+        }
+        pill_width
+    }
+
+    /// Draws the open windows in a pill of at most `max_width`.
+    fn taskbar(&mut self, x: f32, max_width: f32) {
+        let state = self.state;
+        let entries = taskbar_entries(state);
+        // Workspace names only help when several workspaces are on show.
+        let label_widths: Vec<(u32, f32)> = match state.settings.taskbar_view {
+            TaskbarView::CurrentWorkspace => Vec::new(),
+            TaskbarView::AllWorkspaces => state
+                .workspaces
+                .iter()
+                .map(|ws| {
+                    let style = self.small_label_style(ws.active);
+                    let width = self.text_width(&ws.name, style) + TASKBAR_LABEL_PAD_X * 2.0;
+                    (ws.id, width)
+                })
+                .collect(),
         };
 
-        if !visible.is_empty() {
-            let tb_pill = Rect::new(left_x, pill_y, tb_w, pill_h);
-            fill_rounded_rect(pixmap, tb_pill, bar.pill_radius, pill_bg, scale);
+        let fit = self.fit_taskbar(&entries, &label_widths, max_width);
+        if fit.visible.is_empty() {
+            return;
+        }
+        self.pill(self.pill_rect(x, fit.width));
 
-            let divider_color = colors.muted_color().with_alpha(0.4);
-            let mut tx = left_x + tb_pad;
-            for (idx, group) in taskbar_groups(&visible).enumerate() {
-                if idx > 0 {
-                    // The previous item already added its own gap.
-                    tx -= TASKBAR_ITEM_GAP;
-                    let divider = Rect::new(
-                        tx + (TASKBAR_GROUP_GAP - 1.0) * 0.5,
-                        pill_y + (pill_h - TASKBAR_DIVIDER_HEIGHT) * 0.5,
-                        1.0,
-                        TASKBAR_DIVIDER_HEIGHT,
-                    );
-                    fill_rounded_rect(pixmap, divider, 0.0, divider_color, scale);
-                    tx += TASKBAR_GROUP_GAP;
-                }
-                if let Some(ws) = group[0].workspace.filter(|_| show_labels) {
-                    let label_rect = Rect::new(tx, inner_y, label_width(Some(ws)), inner_h);
-                    let label_color = if ws.active {
-                        colors.accent_color()
-                    } else {
-                        colors.muted_color()
-                    };
-                    text.draw_text_centered(
-                        pixmap,
-                        &ws.name,
-                        label_rect,
-                        &font.family,
-                        small_font_size,
-                        ws.active,
-                        label_color,
-                        scale,
-                    );
-                    tx += label_rect.width;
-                }
-                for TaskbarEntry { window: tl, .. } in group {
-                    let item_rect = Rect::new(tx, inner_y, TASKBAR_ITEM_WIDTH, inner_h);
-                    let target = BarHitTarget::Toplevel(tl.id);
-                    let is_hovered = state.hovered_bar_target.as_ref() == Some(&target);
-
-                    if tl.activated {
-                        fill_rounded_rect(pixmap, item_rect, INNER_PILL_RADIUS, hover_bg, scale);
-                        let underline_rect = Rect::new(
-                            item_rect.x + ACTIVE_UNDERLINE_INSET_X,
-                            item_rect.y + item_rect.height - ACTIVE_UNDERLINE_HEIGHT,
-                            (item_rect.width - ACTIVE_UNDERLINE_INSET_X * 2.0).max(1.0),
-                            ACTIVE_UNDERLINE_HEIGHT,
-                        );
-                        fill_rounded_rect(
-                            pixmap,
-                            underline_rect,
-                            ACTIVE_UNDERLINE_HEIGHT * 0.5,
-                            colors.accent_color(),
-                            scale,
-                        );
-                    } else if is_hovered {
-                        fill_rounded_rect(pixmap, item_rect, INNER_PILL_RADIUS, hover_bg, scale);
-                    }
-
-                    if let Some(icon) = icons.get_or_load(&tl.app_id, TASKBAR_ICON_PX, scale) {
-                        let icon_w = icon.width() as f32;
-                        let icon_h = icon.height() as f32;
-                        let dst_x = (item_rect.x * scale + (item_rect.width * scale - icon_w) * 0.5)
-                            .round() as i32;
-                        let dst_y = (item_rect.y * scale
-                            + (item_rect.height * scale - icon_h) * 0.5)
-                            .round() as i32;
-                        let paint = PixmapPaint {
-                            opacity: if tl.minimized { 0.5 } else { 1.0 },
-                            blend_mode: BlendMode::SourceOver,
-                            quality: FilterQuality::Nearest,
-                        };
-                        pixmap.draw_pixmap(
-                            dst_x,
-                            dst_y,
-                            icon.as_ref().as_ref(),
-                            &paint,
-                            Transform::identity(),
-                            None,
-                        );
-                    } else {
-                        let base_color = if tl.activated {
-                            colors.fg_color()
-                        } else {
-                            colors.muted_color()
-                        };
-                        let glyph_color = if tl.minimized {
-                            base_color.with_alpha(0.5)
-                        } else {
-                            base_color
-                        };
-                        text.draw_text_centered(
-                            pixmap,
-                            ICON_WINDOW_FALLBACK,
-                            item_rect,
-                            &font.icon_family,
-                            font.size,
-                            true,
-                            glyph_color,
-                            scale,
-                        );
-                    }
-
-                    layout.regions.push((item_rect, target));
-                    tx += TASKBAR_ITEM_WIDTH + TASKBAR_ITEM_GAP;
-                }
+        let mut item_x = x + state.theme.bar.workspace_padding_x as f32;
+        for (idx, group) in taskbar_groups(&fit.visible).enumerate() {
+            if idx > 0 {
+                item_x -= TASKBAR_ITEM_GAP; // The previous item already added its own gap.
+                self.taskbar_divider(item_x);
+                item_x += TASKBAR_GROUP_GAP;
             }
-
-            if let Some((badge, badge_w)) = overflow_badge {
-                let badge_rect = Rect::new(tx, inner_y, badge_w, inner_h);
-                text.draw_text_centered(
-                    pixmap,
-                    &badge,
-                    badge_rect,
-                    &font.family,
-                    small_font_size,
-                    false,
-                    colors.muted_color(),
-                    scale,
-                );
+            if let Some(ws) = group[0].workspace {
+                let width = label_width(&label_widths, ws);
+                self.taskbar_label(ws, item_x, width);
+                item_x += width;
             }
+            for entry in group {
+                self.taskbar_window(entry.window, item_x);
+                item_x += TASKBAR_ITEM_WIDTH + TASKBAR_ITEM_GAP;
+            }
+        }
+
+        if let Some((badge, width)) = fit.badge {
+            let rect = self.item_rect(item_x, width);
+            let style = self.small_label_style(false);
+            self.draw_text(&badge, rect, style, self.colors().muted);
         }
     }
 
-    // -----------------------------------------------------------------------
-    // Center Zone: Clock pill (+ DND pill immediately to its right when active)
-    // -----------------------------------------------------------------------
-    let clock_bg = if state.hovered_bar_target == Some(BarHitTarget::Clock) {
-        hover_bg
-    } else {
-        pill_bg
-    };
-    fill_rounded_rect(pixmap, clock_rect, bar.pill_radius, clock_bg, scale);
-    text.draw_text_centered(
-        pixmap,
-        &state.clock_text,
-        clock_rect,
-        &font.family,
-        font.size,
-        false,
-        colors.fg_color(),
-        scale,
-    );
-    layout.regions.push((clock_rect, BarHitTarget::Clock));
+    /// Picks as many windows as fit in `max_width`, with a badge that counts the others.
+    fn fit_taskbar(
+        &mut self,
+        entries: &[TaskbarEntry<'a>],
+        label_widths: &[(u32, f32)],
+        max_width: f32,
+    ) -> TaskbarFit<'a> {
+        let pad_x = self.state.theme.bar.workspace_padding_x as f32;
+        let width_of = |visible: &[TaskbarEntry]| pad_x * 2.0 + items_width(visible, label_widths);
 
-    if state.dnd_active {
-        let (dnd_tw, _) =
-            text.measure_line(ICON_BELL_SLASH, &font.icon_family, font.size, true, scale);
-        let dnd_w = (dnd_tw.max(font.size) + pad_x * 2.0).max(pill_h);
-        let dnd_rect = Rect::new(clock_rect.x + clock_rect.width + gap, pill_y, dnd_w, pill_h);
-        let dnd_bg = if state.hovered_bar_target == Some(BarHitTarget::Dnd) {
-            hover_bg
-        } else {
-            pill_bg
-        };
-        fill_rounded_rect(pixmap, dnd_rect, bar.pill_radius, dnd_bg, scale);
-        text.draw_text_centered(
-            pixmap,
-            ICON_BELL_SLASH,
-            dnd_rect,
-            &font.icon_family,
-            font.size,
-            true,
-            colors.amber_color(),
-            scale,
+        let width = width_of(entries);
+        if width <= max_width {
+            return TaskbarFit {
+                visible: entries.to_vec(),
+                badge: None,
+                width,
+            };
+        }
+        for slots in (1..entries.len()).rev() {
+            let visible = select_visible_entries(entries, slots);
+            let badge = format!("+{}", entries.len() - slots);
+            let badge_width = self.text_width(&badge, self.small_label_style(false)) + 6.0;
+            let width = width_of(&visible) + TASKBAR_ITEM_GAP + badge_width;
+            if width <= max_width {
+                return TaskbarFit {
+                    visible,
+                    badge: Some((badge, badge_width)),
+                    width,
+                };
+            }
+        }
+        let visible = select_visible_entries(entries, 1);
+        let width = width_of(&visible);
+        if width <= max_width {
+            return TaskbarFit {
+                visible,
+                badge: None,
+                width,
+            };
+        }
+        TaskbarFit::default()
+    }
+
+    fn taskbar_divider(&mut self, x: f32) {
+        let pill = self.pill_rect(x, TASKBAR_GROUP_GAP);
+        let rect = Rect::new(
+            x + (TASKBAR_GROUP_GAP - 1.0) * 0.5,
+            pill.y + (pill.height - TASKBAR_DIVIDER_HEIGHT) * 0.5,
+            1.0,
+            TASKBAR_DIVIDER_HEIGHT,
         );
-        layout.regions.push((dnd_rect, BarHitTarget::Dnd));
+        self.fill(rect, 0.0, self.colors().muted.with_alpha(0.4));
     }
 
-    // -----------------------------------------------------------------------
-    // Right Zone: Unified Status Cluster pill + Sliders (Control Center) pill
-    // -----------------------------------------------------------------------
-    let (sl_tw, _) = text.measure_line(ICON_SLIDERS, &font.icon_family, font.size, true, scale);
-    let sliders_w = (sl_tw.max(font.size) + pad_x * 2.0).max(pill_h);
-    let sliders_x = (logical_width as f32 - bar.margin_x as f32 - sliders_w).max(0.0);
-    let sliders_rect = Rect::new(sliders_x, pill_y, sliders_w, pill_h);
-    let sliders_bg = if state.hovered_bar_target == Some(BarHitTarget::ControlCenter) {
-        hover_bg
-    } else {
-        pill_bg
-    };
-    fill_rounded_rect(pixmap, sliders_rect, bar.pill_radius, sliders_bg, scale);
-    text.draw_text_centered(
-        pixmap,
-        ICON_SLIDERS,
-        sliders_rect,
-        &font.icon_family,
-        font.size,
-        true,
-        colors.fg_color(),
-        scale,
-    );
-    layout
-        .regions
-        .push((sliders_rect, BarHitTarget::ControlCenter));
-
-    let wifi_color = if state.wifi.powered && state.wifi.connected_ssid.is_some() {
-        colors.fg_color()
-    } else {
-        colors.muted_color()
-    };
-    let bt_color = if state.bluetooth.powered && state.bluetooth.paired.iter().any(|d| d.connected)
-    {
-        colors.fg_color()
-    } else {
-        colors.muted_color()
-    };
-    let (volume_icon, volume_color) =
-        volume_visual(state.audio.sink_volume, state.audio.sink_muted, colors);
-    let (battery_icon, battery_color, battery_label) =
-        battery_visual(state.battery.as_ref(), colors);
-
-    let item_pad = bar.cluster_item_padding_x as f32;
-    let cluster_items: [(&str, &str, RgbaColor, Option<&str>, BarHitTarget); 4] = [
-        (
-            ICON_WIFI,
-            &font.icon_family,
-            wifi_color,
-            None,
-            BarHitTarget::Wifi,
-        ),
-        (
-            ICON_BLUETOOTH,
-            &font.brand_icon_family,
-            bt_color,
-            None,
-            BarHitTarget::Bluetooth,
-        ),
-        (
-            volume_icon,
-            &font.icon_family,
-            volume_color,
-            None,
-            BarHitTarget::Volume,
-        ),
-        (
-            battery_icon,
-            &font.icon_family,
-            battery_color,
-            battery_label.as_deref(),
-            BarHitTarget::Battery,
-        ),
-    ];
-
-    let mut measured = Vec::with_capacity(cluster_items.len());
-    let mut cluster_w = 0.0_f32;
-    for (glyph, family, icon_color, label, target) in cluster_items {
-        let (tw, _) = text.measure_line(glyph, family, font.size, true, scale);
-        let icon_w = tw.max(font.size);
-        let label_w = label
-            .map(|lbl| {
-                text.measure_line(lbl, &font.family, font.size, false, scale)
-                    .0
-            })
-            .unwrap_or(0.0);
-        let w = if label.is_some() {
-            item_pad * 2.0 + icon_w + CLUSTER_ICON_TEXT_GAP + label_w
+    fn taskbar_label(&mut self, ws: &WorkspaceInfo, x: f32, width: f32) {
+        if width <= 0.0 {
+            return;
+        }
+        let color = if ws.active {
+            self.colors().accent
         } else {
-            icon_w + item_pad * 2.0
+            self.colors().muted
         };
-        cluster_w += w;
-        measured.push((glyph, family, icon_color, icon_w, label, label_w, target, w));
+        let rect = self.item_rect(x, width);
+        self.draw_text(&ws.name, rect, self.small_label_style(ws.active), color);
     }
 
-    let cluster_x = (sliders_rect.x - gap - cluster_w).max(0.0);
-    let cluster_rect = Rect::new(cluster_x, pill_y, cluster_w, pill_h);
-    fill_rounded_rect(pixmap, cluster_rect, bar.pill_radius, pill_bg, scale);
+    fn taskbar_window(&mut self, window: &ToplevelInfo, x: f32) {
+        let colors = self.colors();
+        let rect = self.item_rect(x, TASKBAR_ITEM_WIDTH);
+        let target = BarHitTarget::Toplevel(window.id);
 
-    let mut cx = cluster_x;
-    for (glyph, family, icon_color, icon_w, label, label_w, target, w) in measured {
-        let item_rect = Rect::new(cx, pill_y, w, pill_h);
-        let is_hovered = state.hovered_bar_target.as_ref() == Some(&target);
-        if is_hovered {
-            fill_rounded_rect(pixmap, item_rect, bar.pill_radius, hover_bg, scale);
+        if window.activated || self.is_hovered(target) {
+            self.fill(rect, INNER_PILL_RADIUS, colors.hover);
         }
-        if let Some(lbl) = label {
-            let icon_rect = Rect::new(cx + item_pad, pill_y, icon_w, pill_h);
-            text.draw_text_centered(
-                pixmap, glyph, icon_rect, family, font.size, true, icon_color, scale,
+        if window.activated {
+            let underline = Rect::new(
+                rect.x + ACTIVE_UNDERLINE_INSET_X,
+                rect.y + rect.height - ACTIVE_UNDERLINE_HEIGHT,
+                (rect.width - ACTIVE_UNDERLINE_INSET_X * 2.0).max(1.0),
+                ACTIVE_UNDERLINE_HEIGHT,
             );
-            let label_rect = Rect::new(
-                icon_rect.x + icon_rect.width + CLUSTER_ICON_TEXT_GAP,
-                pill_y,
-                label_w,
-                pill_h,
-            );
-            text.draw_text_centered(
-                pixmap,
-                lbl,
-                label_rect,
-                &font.family,
-                font.size,
-                false,
-                icon_color,
-                scale,
+            self.fill(underline, ACTIVE_UNDERLINE_HEIGHT * 0.5, colors.accent);
+        }
+
+        let opacity = if window.minimized { 0.5 } else { 1.0 };
+        let icon = self
+            .icons
+            .get_or_load(&window.app_id, TASKBAR_ICON_PX, self.scale);
+        if let Some(icon) = icon {
+            let centered = |start: f32, size: f32, icon_size: u32| {
+                let offset = (size * self.scale - icon_size as f32) * 0.5;
+                (start * self.scale + offset).round() as i32
+            };
+            let paint = PixmapPaint {
+                opacity,
+                blend_mode: BlendMode::SourceOver,
+                quality: FilterQuality::Nearest,
+            };
+            self.pixmap.draw_pixmap(
+                centered(rect.x, rect.width, icon.width()),
+                centered(rect.y, rect.height, icon.height()),
+                icon.as_ref().as_ref(),
+                &paint,
+                Transform::identity(),
+                None,
             );
         } else {
-            text.draw_text_centered(
-                pixmap, glyph, item_rect, family, font.size, true, icon_color, scale,
-            );
+            let color = if window.activated {
+                colors.fg
+            } else {
+                colors.muted
+            };
+            let style = self.icon_style();
+            self.draw_text(ICON_WINDOW_FALLBACK, rect, style, color.with_alpha(opacity));
         }
-        layout.regions.push((item_rect, target));
-        cx += w;
+        self.layout.regions.push((rect, target));
     }
 
-    layout
+    /// Where the clock goes: in the middle of a bar of `bar_width`.
+    fn clock_rect(&mut self, bar_width: f32) -> Rect {
+        let pad_x = self.state.theme.bar.pill_padding_x as f32;
+        let width = self.text_width(&self.state.clock_text, self.label_style(false)) + pad_x * 2.0;
+        self.pill_rect(((bar_width - width) * 0.5).max(0.0), width)
+    }
+
+    fn clock(&mut self, rect: Rect) {
+        self.button_pill(rect, BarHitTarget::Clock);
+        let color = self.colors().fg;
+        self.draw_text(&self.state.clock_text, rect, self.label_style(false), color);
+    }
+
+    fn do_not_disturb(&mut self, x: f32) {
+        let width = self.icon_pill_width(ICON_BELL_SLASH);
+        let rect = self.pill_rect(x, width);
+        self.button_pill(rect, BarHitTarget::Dnd);
+        let color = self.colors().amber;
+        self.draw_text(ICON_BELL_SLASH, rect, self.icon_style(), color);
+    }
+
+    /// Draws the Control Center button at the end of the bar and returns where it is.
+    fn sliders(&mut self, bar_width: f32) -> Rect {
+        let width = self.icon_pill_width(ICON_SLIDERS);
+        let margin = self.state.theme.bar.margin_x as f32;
+        let rect = self.pill_rect((bar_width - margin - width).max(0.0), width);
+        self.button_pill(rect, BarHitTarget::ControlCenter);
+        let color = self.colors().fg;
+        self.draw_text(ICON_SLIDERS, rect, self.icon_style(), color);
+        rect
+    }
+
+    /// Draws the status items in one pill that ends at `right`.
+    fn status_cluster(&mut self, right: f32) {
+        let bar = &self.state.theme.bar;
+        let pad_x = bar.cluster_item_padding_x as f32;
+        let label_style = self.label_style(false);
+
+        let items = status_items(self.state).map(|item| {
+            let icon_style = Style {
+                family: if item.brand {
+                    &self.state.theme.font.brand_icon_family
+                } else {
+                    &self.state.theme.font.icon_family
+                },
+                ..self.icon_style()
+            };
+            let icon_width = self.icon_width(item.glyph, icon_style);
+            let label_width = item
+                .label
+                .as_ref()
+                .map(|label| self.text_width(label, label_style));
+            (item, icon_style, icon_width, label_width)
+        });
+        let item_width = |icon_width: f32, label_width: Option<f32>| {
+            pad_x * 2.0 + icon_width + label_width.map_or(0.0, |w| CLUSTER_ICON_TEXT_GAP + w)
+        };
+        let width: f32 = items
+            .iter()
+            .map(|(_, _, icon, label)| item_width(*icon, *label))
+            .sum();
+
+        let mut x = (right - width).max(0.0);
+        self.pill(self.pill_rect(x, width));
+        for (item, icon_style, icon_width, label_width) in items {
+            let rect = self.pill_rect(x, item_width(icon_width, label_width));
+            if self.is_hovered(item.target) {
+                self.fill(rect, bar.pill_radius, self.colors().hover);
+            }
+            let icon_rect = self.pill_rect(x + pad_x, icon_width);
+            self.draw_text(item.glyph, icon_rect, icon_style, item.color);
+            if let (Some(label), Some(label_width)) = (&item.label, label_width) {
+                let label_x = icon_rect.x + icon_width + CLUSTER_ICON_TEXT_GAP;
+                let label_rect = self.pill_rect(label_x, label_width);
+                self.draw_text(label, label_rect, label_style, item.color);
+            }
+            self.layout.regions.push((rect, item.target));
+            x += rect.width;
+        }
+    }
+}
+
+fn label_width(label_widths: &[(u32, f32)], ws: &WorkspaceInfo) -> f32 {
+    label_widths
+        .iter()
+        .find(|(id, _)| *id == ws.id)
+        .map_or(0.0, |(_, width)| *width)
+}
+
+/// The width of taskbar entries with their workspace names and the gaps between them.
+fn items_width(entries: &[TaskbarEntry<'_>], label_widths: &[(u32, f32)]) -> f32 {
+    let groups: f32 = taskbar_groups(entries)
+        .map(|group| {
+            group[0]
+                .workspace
+                .map_or(0.0, |ws| label_width(label_widths, ws))
+                + group.len() as f32 * TASKBAR_ITEM_WIDTH
+                + (group.len() - 1) as f32 * TASKBAR_ITEM_GAP
+        })
+        .sum();
+    let gaps = taskbar_groups(entries).count().saturating_sub(1);
+    groups + gaps as f32 * TASKBAR_GROUP_GAP
 }
 
 #[cfg(test)]
@@ -847,7 +881,6 @@ mod tests {
             ToplevelInfo {
                 id: 10,
                 app_id: "labbar-missing-icon-a".into(),
-                title: "Normal".into(),
                 activated: false,
                 minimized: false,
                 workspace: None,
@@ -855,7 +888,6 @@ mod tests {
             ToplevelInfo {
                 id: 20,
                 app_id: "labbar-missing-icon-b".into(),
-                title: "Active".into(),
                 activated: true,
                 minimized: false,
                 workspace: None,
@@ -863,7 +895,6 @@ mod tests {
             ToplevelInfo {
                 id: 30,
                 app_id: "labbar-missing-icon-c".into(),
-                title: "Minimized".into(),
                 activated: false,
                 minimized: true,
                 workspace: None,
@@ -1009,7 +1040,6 @@ mod tests {
         state.toplevels = vec![ToplevelInfo {
             id: 99,
             app_id: "labbar-missing-icon-ws".into(),
-            title: "Window".into(),
             activated: false,
             minimized: false,
             workspace: None,
@@ -1144,83 +1174,51 @@ mod tests {
 
         assert_eq!(
             battery_visual(None, &colors),
-            (ICON_BATTERY_FULL, colors.muted_color(), None)
+            (ICON_BATTERY_FULL, colors.muted, None)
         );
         assert_eq!(
             battery_visual(Some(&bat(100, BatteryStatus::Full)), &colors),
-            (
-                ICON_BATTERY_FULL,
-                colors.green_color(),
-                Some("100%".to_owned())
-            )
+            (ICON_BATTERY_FULL, colors.green, Some("100%".to_owned()))
         );
         assert_eq!(
             battery_visual(Some(&bat(50, BatteryStatus::Charging)), &colors),
-            (
-                ICON_BATTERY_HALF,
-                colors.green_color(),
-                Some("50%".to_owned())
-            )
+            (ICON_BATTERY_HALF, colors.green, Some("50%".to_owned()))
         );
         assert_eq!(
             battery_visual(Some(&bat(10, BatteryStatus::Charging)), &colors),
-            (
-                ICON_BATTERY_EMPTY,
-                colors.green_color(),
-                Some("10%".to_owned())
-            )
+            (ICON_BATTERY_EMPTY, colors.green, Some("10%".to_owned()))
         );
         assert_eq!(
             battery_visual(Some(&bat(80, BatteryStatus::NotCharging)), &colors),
             (
                 ICON_BATTERY_THREE_QUARTERS,
-                colors.fg_color(),
+                colors.fg,
                 Some("80%".to_owned())
             )
         );
         assert_eq!(
             battery_visual(Some(&bat(100, BatteryStatus::Discharging)), &colors),
-            (
-                ICON_BATTERY_FULL,
-                colors.fg_color(),
-                Some("100%".to_owned())
-            )
+            (ICON_BATTERY_FULL, colors.fg, Some("100%".to_owned()))
         );
         assert_eq!(
             battery_visual(Some(&bat(50, BatteryStatus::Discharging)), &colors),
-            (ICON_BATTERY_HALF, colors.fg_color(), Some("50%".to_owned()))
+            (ICON_BATTERY_HALF, colors.fg, Some("50%".to_owned()))
         );
         assert_eq!(
             battery_visual(Some(&bat(20, BatteryStatus::Discharging)), &colors),
-            (
-                ICON_BATTERY_QUARTER,
-                colors.amber_color(),
-                Some("20%".to_owned())
-            )
+            (ICON_BATTERY_QUARTER, colors.amber, Some("20%".to_owned()))
         );
         assert_eq!(
             battery_visual(Some(&bat(10, BatteryStatus::Discharging)), &colors),
-            (
-                ICON_BATTERY_EMPTY,
-                colors.red_color(),
-                Some("10%".to_owned())
-            )
+            (ICON_BATTERY_EMPTY, colors.red, Some("10%".to_owned()))
         );
         assert_eq!(
             battery_visual(Some(&bat(0, BatteryStatus::Discharging)), &colors),
-            (
-                ICON_BATTERY_EMPTY,
-                colors.red_color(),
-                Some("0%".to_owned())
-            )
+            (ICON_BATTERY_EMPTY, colors.red, Some("0%".to_owned()))
         );
         assert_eq!(
             battery_visual(Some(&bat(120, BatteryStatus::Unknown)), &colors),
-            (
-                ICON_BATTERY_FULL,
-                colors.fg_color(),
-                Some("100%".to_owned())
-            )
+            (ICON_BATTERY_FULL, colors.fg, Some("100%".to_owned()))
         );
     }
 
@@ -1229,35 +1227,35 @@ mod tests {
         let colors = ColorPalette::default();
         assert_eq!(
             volume_visual(0.8, true, &colors),
-            (ICON_VOLUME_MUTE, colors.muted_color())
+            (ICON_VOLUME_MUTE, colors.muted)
         );
         assert_eq!(
             volume_visual(0.0, false, &colors),
-            (ICON_VOLUME_MUTE, colors.muted_color())
+            (ICON_VOLUME_MUTE, colors.muted)
         );
         assert_eq!(
             volume_visual(0.005, false, &colors),
-            (ICON_VOLUME_MUTE, colors.muted_color())
+            (ICON_VOLUME_MUTE, colors.muted)
         );
         assert_eq!(
             volume_visual(f32::NAN, false, &colors),
-            (ICON_VOLUME_MUTE, colors.muted_color())
+            (ICON_VOLUME_MUTE, colors.muted)
         );
         assert_eq!(
             volume_visual(0.01, false, &colors),
-            (ICON_VOLUME_LOW, colors.fg_color())
+            (ICON_VOLUME_LOW, colors.fg)
         );
         assert_eq!(
             volume_visual(0.49, false, &colors),
-            (ICON_VOLUME_LOW, colors.fg_color())
+            (ICON_VOLUME_LOW, colors.fg)
         );
         assert_eq!(
             volume_visual(0.5, false, &colors),
-            (ICON_VOLUME_HIGH, colors.fg_color())
+            (ICON_VOLUME_HIGH, colors.fg)
         );
         assert_eq!(
             volume_visual(1.0, false, &colors),
-            (ICON_VOLUME_HIGH, colors.fg_color())
+            (ICON_VOLUME_HIGH, colors.fg)
         );
     }
 
@@ -1318,7 +1316,6 @@ mod tests {
             .map(|(id, workspace)| ToplevelInfo {
                 id,
                 app_id: format!("labbar-missing-icon-{id}"),
-                title: format!("Window {id}"),
                 activated: false,
                 minimized: false,
                 workspace: *workspace,
@@ -1427,7 +1424,6 @@ mod tests {
             .map(|id| ToplevelInfo {
                 id,
                 app_id: format!("org.example.app{id}"),
-                title: format!("App {id}"),
                 activated: id == 18,
                 minimized: false,
                 workspace: (id > 2).then_some(id % 5),
@@ -1492,7 +1488,6 @@ mod tests {
             .map(|id| ToplevelInfo {
                 id,
                 app_id: format!("org.example.app{id}"),
-                title: format!("App {id}"),
                 activated: id == 1,
                 minimized: false,
                 workspace: None,

@@ -172,7 +172,7 @@ impl CalendarPopup {
             &font.family,
             title_size,
             true,
-            colors.fg_color(),
+            colors.fg,
             scale,
         );
 
@@ -190,18 +190,12 @@ impl CalendarPopup {
         for (target, label, family) in buttons {
             let rect = button_rect(target);
             if self.hovered == Some(target) {
-                fill_rounded_rect(
-                    pixmap,
-                    rect,
-                    widgets::ROW_RADIUS,
-                    colors.hover_color(),
-                    scale,
-                );
+                fill_rounded_rect(pixmap, rect, widgets::ROW_RADIUS, colors.hover, scale);
             }
             let (bold, color) = if target == CalendarHitTarget::Today {
-                (false, colors.accent_color())
+                (false, colors.accent)
             } else {
-                (true, colors.fg_color())
+                (true, colors.fg)
             };
             text.draw_text_centered(
                 pixmap,
@@ -235,7 +229,7 @@ impl CalendarPopup {
                 &font.family,
                 font.size - 2.0,
                 false,
-                colors.muted_color(),
+                colors.muted,
                 scale,
             );
         }
@@ -252,18 +246,12 @@ impl CalendarPopup {
                     TODAY_WIDTH,
                     TODAY_HEIGHT,
                 );
-                fill_rounded_rect(
-                    pixmap,
-                    highlight,
-                    widgets::ROW_RADIUS,
-                    colors.accent_color(),
-                    scale,
-                );
-                colors.bg_color()
+                fill_rounded_rect(pixmap, highlight, widgets::ROW_RADIUS, colors.accent, scale);
+                colors.bg
             } else if first_of_month(date) == month {
-                colors.fg_color()
+                colors.fg
             } else {
-                colors.muted_color().with_alpha(0.45)
+                colors.muted.with_alpha(0.45)
             };
             text.draw_text_centered(
                 pixmap,
@@ -308,7 +296,7 @@ impl CalendarPopup {
             &font.family,
             font.size,
             true,
-            colors.fg_color(),
+            colors.fg,
             scale,
         );
 
@@ -342,7 +330,7 @@ impl CalendarPopup {
             &font.family,
             font.size - 0.5,
             false,
-            colors.muted_color(),
+            colors.muted,
             scale,
         );
     }
@@ -387,7 +375,7 @@ fn render_notification(
             &font.family,
             small,
             false,
-            colors.muted_color(),
+            colors.muted,
             scale,
         );
         summary_w -= name_w + APP_NAME_GAP;
@@ -401,11 +389,7 @@ fn render_notification(
         true,
         scale,
     );
-    let summary_color = if item.critical {
-        colors.red_color()
-    } else {
-        colors.fg_color()
-    };
+    let summary_color = if item.critical { colors.red } else { colors.fg };
     text.draw_text(
         sub,
         &summary,
@@ -429,7 +413,7 @@ fn render_notification(
         &font.family,
         small,
         false,
-        colors.muted_color(),
+        colors.muted,
         scale,
     );
 }
@@ -637,7 +621,7 @@ mod tests {
         let accent = state
             .theme
             .colors
-            .accent_color()
+            .accent
             .to_tiny_skia()
             .premultiply()
             .to_color_u8();

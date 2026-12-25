@@ -1,958 +1,332 @@
+//! Wi-Fi through `iwd` (`net.connman.iwd`) on the system D-Bus.
+//!
+//! `iwd` announces every change with a signal, so nothing is polled. After a signal that matters,
+//! the whole state is read again.
+
 use std::collections::HashMap;
-use std::future::pending;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use futures_util::StreamExt;
-use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
-use tokio::task::JoinHandle;
-use zbus::fdo::{
-    DBusProxy, Error as FdoError, InterfacesAddedStream, InterfacesRemovedStream, ManagedObjects,
-    ObjectManagerProxy, PropertiesChangedStream, PropertiesProxy,
-};
-use zbus::names::InterfaceName;
-use zbus::proxy::{Builder as ProxyBuilder, CacheProperties};
-use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
-use zbus::{Connection, DBusError, Error as ZbusError, Proxy, interface};
+use tokio::sync::{Notify, mpsc, oneshot};
+use zbus::fdo::ManagedObjects;
+use zbus::{Connection, DBusError, ObjectPath, OwnedObjectPath, Variant, interface};
 
+use super::dbus::{
+    InterfacesAdded, InterfacesRemoved, NameOwnerChanged, OBJECT_MANAGER_IFACE, PROPERTIES_IFACE,
+    PropertiesChanged, Service, SystemBus, error_name, is_not_running, property,
+};
 use super::{
-    BackendError, BackendEvent, BoxFuture, WifiBackend, WifiNetwork, WifiSecurity, WifiState,
+    BackendError, BackendEvent, Failure, FailureArea, WifiNetwork, WifiSecurity, WifiState,
+    sort_networks,
 };
 
 const IWD_SERVICE: &str = "net.connman.iwd";
 const IWD_ROOT_PATH: &str = "/";
-const IWD_AGENT_MANAGER_PATH: &str = "/net/connman/iwd";
-const IWD_AGENT_MANAGER_IFACE: &str = "net.connman.iwd.AgentManager";
-const IWD_DEVICE_IFACE: &str = "net.connman.iwd.Device";
-const IWD_STATION_IFACE: &str = "net.connman.iwd.Station";
-const IWD_NETWORK_IFACE: &str = "net.connman.iwd.Network";
-const IWD_ERR_IN_PROGRESS: &str = "net.connman.iwd.InProgress";
-const IWD_ERR_ALREADY_EXISTS: &str = "net.connman.iwd.AlreadyExists";
-const AGENT_OBJECT_PATH: &str = "/org/labbar/iwd/agent";
+const AGENT_MANAGER_PATH: &str = "/net/connman/iwd";
+const AGENT_MANAGER_IFACE: &str = "net.connman.iwd.AgentManager";
+const DEVICE_IFACE: &str = "net.connman.iwd.Device";
+const STATION_IFACE: &str = "net.connman.iwd.Station";
+const NETWORK_IFACE: &str = "net.connman.iwd.Network";
+const AGENT_PATH: &str = "/org/labbar/iwd/agent";
 
 const MIN_SIGNAL_DBM_X100: i32 = -9000;
 const MAX_SIGNAL_DBM_X100: i32 = -3000;
 
-/// D-Bus error returned by [`IwdAgent`] when a passphrase prompt is canceled.
+/// Answer to `iwd` when there is no password to give it.
 #[derive(Debug, DBusError)]
 #[zbus(prefix = "net.connman.iwd.Agent.Error")]
 enum IwdAgentError {
     Canceled(String),
 }
 
-/// Active `iwd` object paths for the selected station-mode Wi-Fi interface.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct StationPaths {
-    device_path: OwnedObjectPath,
-    station_path: OwnedObjectPath,
-}
-
-/// `net.connman.iwd.Agent` D-Bus object exported at `/org/labbar/iwd/agent`.
+/// `net.connman.iwd.Agent`, which `iwd` asks for the password of a new network.
 struct IwdAgent {
-    connection: Connection,
-    tx: mpsc::UnboundedSender<BackendEvent>,
-    registered: Arc<AtomicBool>,
+    conn: Connection,
+    events: mpsc::UnboundedSender<BackendEvent>,
+    canceled: Notify,
 }
 
 #[interface(name = "net.connman.iwd.Agent")]
 impl IwdAgent {
     fn release(&self) {
-        log::info!("iwd agent released");
-        self.registered.store(false, Ordering::Release);
+        log::debug!("iwd released the password agent");
     }
 
     fn cancel(&self, reason: &str) {
-        log::info!("iwd agent request canceled: {reason}");
+        log::info!("iwd canceled its password request: {reason}");
+        self.canceled.notify_waiters();
+        if reason == "timed-out" {
+            let _ = self.events.send(BackendEvent::Failed(Failure {
+                area: FailureArea::Wifi,
+                summary: "Wi-Fi password not sent".into(),
+                reason: "iwd stopped waiting for it".into(),
+            }));
+        }
     }
 
     async fn request_passphrase(&self, network: OwnedObjectPath) -> Result<String, IwdAgentError> {
-        let ssid = resolve_network_ssid(&self.connection, network.as_ref()).await;
-        let (reply_tx, reply_rx) = oneshot::channel();
-        if self
-            .tx
-            .send(BackendEvent::RequestFuzzelPassword {
-                ssid,
-                reply: reply_tx,
-            })
-            .is_err()
-        {
-            return Err(IwdAgentError::Canceled("UI event loop closed".into()));
-        }
+        let canceled = self.canceled.notified();
+        let (reply, answer) = oneshot::channel();
+        let _ = self.events.send(BackendEvent::PasswordNeeded {
+            ssid: network_name(&self.conn, &network).await,
+            reply,
+        });
+        // Dropping `answer` closes the prompt.
+        let password = tokio::select! {
+            answer = answer => answer.ok().flatten(),
+            () = canceled => None,
+        };
+        password.ok_or_else(|| IwdAgentError::Canceled("no password given".into()))
+    }
+}
 
-        match reply_rx.await {
-            Ok(Some(passphrase)) if !passphrase.is_empty() => Ok(passphrase),
-            _ => Err(IwdAgentError::Canceled("Canceled".into())),
+async fn network_name(conn: &Connection, network: &str) -> String {
+    let result: zbus::Result<zbus::OwnedVariant> = iwd(conn)
+        .call(network, PROPERTIES_IFACE, "Get", &(NETWORK_IFACE, "Name"))
+        .await;
+    match result.and_then(String::try_from) {
+        Ok(name) => name,
+        Err(err) => {
+            log::warn!("failed to read the name of {network}: {err}");
+            "Wi-Fi".into()
         }
     }
 }
 
-struct IwdShared {
-    connection: Option<Connection>,
-    tx: mpsc::UnboundedSender<BackendEvent>,
-    active: RwLock<Option<StationPaths>>,
-    agent_registered: Arc<AtomicBool>,
-    agent_exported: AtomicBool,
-    agent_lock: AsyncMutex<()>,
-    state_cache: Mutex<CachedState>,
+struct Shared {
+    bus: SystemBus,
+    events: mpsc::UnboundedSender<BackendEvent>,
+    /// The station-mode device labbar controls. `iwd` puts `Device` and `Station` on one object.
+    device: Mutex<Option<OwnedObjectPath>>,
+    /// Signaled when the state has to be read again. Several signals can share one read.
+    stale: Notify,
 }
 
-#[derive(Debug, Default)]
-struct CachedState {
-    scanning: bool,
-    last_error: Option<String>,
-}
+#[derive(Clone)]
+pub struct IwdWifi(Arc<Shared>);
 
-/// Permanent Alpine-first Wi-Fi backend talking directly to `net.connman.iwd` over system D-Bus.
-pub struct IwdWifiBackend {
-    shared: Arc<IwdShared>,
-    watcher: Option<JoinHandle<()>>,
-}
+impl IwdWifi {
+    /// Starts watching `iwd` in the background. It may be started or restarted at any time.
+    pub fn spawn(bus: SystemBus, events: mpsc::UnboundedSender<BackendEvent>) -> Self {
+        let wifi = Self(Arc::new(Shared {
+            bus,
+            events,
+            device: Mutex::new(None),
+            stale: Notify::new(),
+        }));
+        let watcher = wifi.clone();
+        tokio::spawn(async move {
+            if let Err(err) = watcher.watch().await {
+                log::warn!("stopped watching iwd: {err}");
+                watcher.publish(WifiState::default());
+            }
+        });
+        wifi
+    }
 
-impl IwdWifiBackend {
-    /// Connects to the system bus, registers the passphrase agent if `iwd` is available,
-    /// emits initial [`BackendEvent::WifiUpdated`], and starts the event-driven signal listener.
-    pub async fn new(tx: mpsc::UnboundedSender<BackendEvent>) -> Self {
-        match Connection::system().await {
-            Ok(connection) => Self::from_connection(connection, tx).await,
-            Err(err) => {
-                log::warn!("failed to connect to system D-Bus for iwd: {err}");
-                let shared = Arc::new(IwdShared {
-                    connection: None,
-                    tx,
-                    active: RwLock::new(None),
-                    agent_registered: Arc::new(AtomicBool::new(false)),
-                    agent_exported: AtomicBool::new(false),
-                    agent_lock: AsyncMutex::new(()),
-                    state_cache: Mutex::new(CachedState::default()),
-                });
-                shared.emit_unavailable();
-                Self {
-                    shared,
-                    watcher: None,
+    pub async fn set_powered(&self, powered: bool) -> Result<(), BackendError> {
+        let device = self.require_device()?;
+        iwd(self.0.bus.get().await?)
+            .set_property(&device, DEVICE_IFACE, "Powered", Variant::from(powered))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn scan(&self) -> Result<(), BackendError> {
+        match self.call_station("Scan").await {
+            Err(BackendError::Dbus(err))
+                if error_name(&err) == Some("net.connman.iwd.InProgress") =>
+            {
+                Ok(())
+            }
+            result => result,
+        }
+    }
+
+    pub async fn connect(&self, network_id: &str) -> Result<(), BackendError> {
+        let conn = self.0.bus.get().await?;
+        register_agent(conn).await;
+        iwd(conn)
+            .call(network_id, NETWORK_IFACE, "Connect", &())
+            .await
+            .map_err(connect_error)
+    }
+
+    pub async fn disconnect(&self) -> Result<(), BackendError> {
+        self.call_station("Disconnect").await
+    }
+
+    async fn call_station(&self, method: &str) -> Result<(), BackendError> {
+        let device = self.require_device()?;
+        iwd(self.0.bus.get().await?)
+            .call::<_, ()>(&device, STATION_IFACE, method, &())
+            .await?;
+        Ok(())
+    }
+
+    fn device(&self) -> MutexGuard<'_, Option<OwnedObjectPath>> {
+        self.0.device.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn require_device(&self) -> Result<OwnedObjectPath, BackendError> {
+        self.device()
+            .clone()
+            .ok_or_else(|| BackendError::Unavailable("No Wi-Fi device found".into()))
+    }
+
+    /// Keeps the state up to date until the bus connection is lost.
+    async fn watch(&self) -> Result<(), BackendError> {
+        let conn = self.0.bus.get().await?;
+        let agent = IwdAgent {
+            conn: conn.clone(),
+            events: self.0.events.clone(),
+            canceled: Notify::new(),
+        };
+        conn.object_server().at(AGENT_PATH, agent).await?;
+
+        // Subscribe before the first read, so that no change is missed in between.
+        let iwd = iwd(conn);
+        let mut owners = iwd.owner_changes().await?;
+        let mut added = iwd.signals(OBJECT_MANAGER_IFACE, "InterfacesAdded").await?;
+        let mut removed = iwd
+            .signals(OBJECT_MANAGER_IFACE, "InterfacesRemoved")
+            .await?;
+        let mut changed = iwd.signals(PROPERTIES_IFACE, "PropertiesChanged").await?;
+        self.0.stale.notify_one();
+
+        // Reading waits for replies, and signals must not pile up meanwhile, so both run at once.
+        let listen = async {
+            loop {
+                let stale = tokio::select! {
+                    Some(Ok(message)) = owners.next() => {
+                        let runs = message
+                            .body()
+                            .deserialize::<NameOwnerChanged>()
+                            .is_ok_and(|(_, _, owner)| !owner.is_empty());
+                        if !runs {
+                            self.publish(WifiState::default());
+                        }
+                        runs
+                    }
+                    Some(Ok(message)) = added.next() => message
+                        .body()
+                        .deserialize::<InterfacesAdded>()
+                        .is_ok_and(|(_, added)| added.keys().any(|name| is_relevant(name))),
+                    Some(Ok(message)) = removed.next() => message
+                        .body()
+                        .deserialize::<InterfacesRemoved>()
+                        .is_ok_and(|(_, removed)| removed.iter().any(|name| is_relevant(name))),
+                    Some(Ok(message)) = changed.next() => message
+                        .body()
+                        .deserialize::<PropertiesChanged>()
+                        .is_ok_and(is_relevant_change),
+                    else => return,
+                };
+                if stale {
+                    self.0.stale.notify_one();
                 }
             }
-        }
-    }
-
-    /// Initializes the backend on an existing D-Bus [`Connection`].
-    pub async fn from_connection(
-        connection: Connection,
-        tx: mpsc::UnboundedSender<BackendEvent>,
-    ) -> Self {
-        let shared = Arc::new(IwdShared {
-            connection: Some(connection.clone()),
-            tx,
-            active: RwLock::new(None),
-            agent_registered: Arc::new(AtomicBool::new(false)),
-            agent_exported: AtomicBool::new(false),
-            agent_lock: AsyncMutex::new(()),
-            state_cache: Mutex::new(CachedState::default()),
-        });
-
-        let _ = shared.ensure_agent_registered().await;
-        shared.rediscover_and_emit(true).await;
-
-        let watcher_shared = Arc::clone(&shared);
-        let watcher = tokio::spawn(async move {
-            run_event_loop(connection, watcher_shared).await;
-        });
-
-        Self {
-            shared,
-            watcher: Some(watcher),
-        }
-    }
-
-    /// Stops the signal listener and unregisters the `iwd` passphrase agent if registered.
-    pub async fn shutdown(&mut self) {
-        if let Some(handle) = self.watcher.take() {
-            handle.abort();
-        }
-        let Some(conn) = self.shared.connection.clone() else {
-            return;
         };
-        unregister_and_remove_agent(
-            &conn,
-            &self.shared.agent_registered,
-            self.shared.agent_exported.swap(false, Ordering::AcqRel),
+        let read = async {
+            loop {
+                self.0.stale.notified().await;
+                self.publish(self.read_state(iwd).await.unwrap_or_else(|err| {
+                    if is_not_running(&err) {
+                        log::debug!("iwd is not running");
+                    } else {
+                        log::warn!("failed to read the Wi-Fi state from iwd: {err}");
+                    }
+                    WifiState::default()
+                }));
+            }
+        };
+        tokio::select! {
+            () = listen => Err(BackendError::Unavailable("system bus connection lost".into())),
+            () = read => Ok(()),
+        }
+    }
+
+    fn publish(&self, state: WifiState) {
+        let _ = self.0.events.send(BackendEvent::WifiUpdated(state));
+    }
+
+    async fn read_state(&self, iwd: Service<'_>) -> zbus::Result<WifiState> {
+        let objects = iwd.objects(IWD_ROOT_PATH).await?;
+        let device = find_station_device(&objects, self.device().as_ref());
+        self.device().clone_from(&device);
+        let Some(device) = device else {
+            return Ok(WifiState::default());
+        };
+
+        // A device that is powered off has no `Station`, and so no networks to ask for.
+        let ordered = if objects[&device].contains_key(STATION_IFACE) {
+            iwd.call(&device, STATION_IFACE, "GetOrderedNetworks", &())
+                .await
+                .unwrap_or_else(|err| {
+                    log::debug!("iwd did not list its networks: {err}");
+                    Vec::new()
+                })
+        } else {
+            Vec::new()
+        };
+        Ok(build_state(&objects, &device, &ordered))
+    }
+}
+
+fn iwd(conn: &Connection) -> Service<'_> {
+    Service {
+        conn,
+        name: IWD_SERVICE,
+    }
+}
+
+/// Offers labbar as the one to ask for passwords. `iwd` forgets it when either side restarts.
+async fn register_agent(conn: &Connection) {
+    let agent = ObjectPath::from_static_str_unchecked(AGENT_PATH);
+    let result: zbus::Result<()> = iwd(conn)
+        .call(
+            AGENT_MANAGER_PATH,
+            AGENT_MANAGER_IFACE,
+            "RegisterAgent",
+            &(agent,),
         )
         .await;
+    if let Err(err) = result
+        && error_name(&err) != Some("net.connman.iwd.AlreadyExists")
+    {
+        log::warn!("iwd cannot ask labbar for passwords: {err}");
     }
 }
 
-impl Drop for IwdWifiBackend {
-    fn drop(&mut self) {
-        if let Some(handle) = self.watcher.take() {
-            handle.abort();
+fn connect_error(err: zbus::Error) -> BackendError {
+    match error_name(&err) {
+        // The user closed the password prompt, or started another connection.
+        Some("net.connman.iwd.Aborted") => BackendError::Canceled,
+        Some("net.connman.iwd.Failed") => {
+            BackendError::Failed("Wrong password, or no answer from the network".into())
         }
-
-        let was_registered = self.shared.agent_registered.swap(false, Ordering::AcqRel);
-        let was_exported = self.shared.agent_exported.swap(false, Ordering::AcqRel);
-        if (!was_registered && !was_exported) || self.shared.connection.is_none() {
-            return;
+        Some("net.connman.iwd.NotConfigured") => {
+            BackendError::Failed("Needs a profile in /var/lib/iwd first".into())
         }
-
-        let Some(conn) = self.shared.connection.clone() else {
-            return;
-        };
-
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn(async move {
-                if was_registered {
-                    let _ = call_unregister_agent(&conn).await;
-                }
-                if was_exported {
-                    let _ = conn
-                        .object_server()
-                        .remove::<IwdAgent, _>(AGENT_OBJECT_PATH)
-                        .await;
-                }
-            });
-        }
+        _ => err.into(),
     }
 }
 
-impl WifiBackend for IwdWifiBackend {
-    fn set_powered(&self, powered: bool) -> BoxFuture<'_, Result<(), BackendError>> {
-        Box::pin(async move {
-            let conn = self.shared.require_connection()?;
-            let paths = self.shared.require_station()?;
-            let proxy = properties_proxy(&conn, paths.device_path.as_ref()).await?;
-            let iface = InterfaceName::from_static_str(IWD_DEVICE_IFACE)
-                .map_err(|err| BackendError::Dbus(err.to_string()))?;
-            let value = Value::from(powered);
-            proxy
-                .set(iface, "Powered", value)
-                .await
-                .map_err(|err| BackendError::Dbus(err.to_string()))?;
-            if !powered {
-                self.shared.set_last_error(None);
-            }
-            Ok(())
-        })
-    }
-
-    fn scan(&self) -> BoxFuture<'_, Result<(), BackendError>> {
-        Box::pin(async move {
-            let conn = self.shared.require_connection()?;
-            let paths = self.shared.require_station()?;
-            let proxy = station_proxy(&conn, paths.station_path.as_ref()).await?;
-            match proxy.call::<_, _, ()>("Scan", &()).await {
-                Ok(()) => Ok(()),
-                Err(err) if is_dbus_error(&err, IWD_ERR_IN_PROGRESS) => Ok(()),
-                Err(err) => Err(BackendError::Dbus(err.to_string())),
-            }
-        })
-    }
-
-    fn connect(&self, network_id: &str) -> BoxFuture<'_, Result<(), BackendError>> {
-        let network_id = network_id.to_owned();
-        Box::pin(async move {
-            let conn = match self.shared.require_connection() {
-                Ok(conn) => conn,
-                Err(err) => {
-                    self.shared.emit_error(err.to_string());
-                    return Err(err);
-                }
-            };
-
-            if let Err(err) = self.shared.ensure_agent_registered().await {
-                log::warn!("failed to register iwd agent before connect: {err}");
-            }
-
-            let network_path = match OwnedObjectPath::try_from(network_id.as_str()) {
-                Ok(path) => path,
-                Err(err) => {
-                    let msg = format!("invalid iwd network path '{network_id}': {err}");
-                    self.shared.emit_error(msg.clone());
-                    return Err(BackendError::Dbus(msg));
-                }
-            };
-
-            self.shared.set_last_error(None);
-
-            let proxy = match build_iwd_proxy(&conn, network_path.as_ref(), IWD_NETWORK_IFACE).await
-            {
-                Ok(proxy) => proxy,
-                Err(err) => {
-                    let msg = err.to_string();
-                    self.shared.emit_error(msg.clone());
-                    return Err(err);
-                }
-            };
-
-            match proxy.call::<_, _, ()>("Connect", &()).await {
-                Ok(()) => {
-                    self.shared.set_last_error(None);
-                    Ok(())
-                }
-                Err(err) => {
-                    let msg = format_iwd_error(&err);
-                    self.shared.emit_error(msg.clone());
-                    Err(BackendError::Dbus(msg))
-                }
-            }
-        })
-    }
-
-    fn disconnect(&self) -> BoxFuture<'_, Result<(), BackendError>> {
-        Box::pin(async move {
-            let conn = self.shared.require_connection()?;
-            let paths = self.shared.require_station()?;
-            let proxy = station_proxy(&conn, paths.station_path.as_ref()).await?;
-            proxy
-                .call::<_, _, ()>("Disconnect", &())
-                .await
-                .map_err(|err| BackendError::Dbus(err.to_string()))
-        })
-    }
-
-    fn refresh(&self) -> BoxFuture<'_, Result<(), BackendError>> {
-        Box::pin(async move {
-            if self.shared.connection.is_none() {
-                self.shared.emit_unavailable();
-                return Ok(());
-            }
-            self.shared.rediscover_and_emit(true).await;
-            Ok(())
-        })
-    }
+fn is_relevant(interface: &str) -> bool {
+    matches!(interface, DEVICE_IFACE | STATION_IFACE | NETWORK_IFACE)
 }
 
-impl IwdShared {
-    fn require_connection(&self) -> Result<Connection, BackendError> {
-        self.connection
-            .clone()
-            .ok_or_else(|| BackendError::Unavailable("system D-Bus connection unavailable".into()))
-    }
-
-    fn require_station(&self) -> Result<StationPaths, BackendError> {
-        self.active
-            .read()
-            .ok()
-            .and_then(|guard| guard.clone())
-            .ok_or_else(|| BackendError::Unavailable("no iwd station device available".into()))
-    }
-
-    fn current_station(&self) -> Option<StationPaths> {
-        self.active.read().ok().and_then(|guard| guard.clone())
-    }
-
-    fn set_station(&self, paths: Option<StationPaths>) {
-        if let Ok(mut guard) = self.active.write() {
-            *guard = paths;
-        }
-    }
-
-    fn is_scanning(&self) -> bool {
-        self.state_cache
-            .lock()
-            .map(|guard| guard.scanning)
-            .unwrap_or(false)
-    }
-
-    fn set_scanning(&self, scanning: bool) {
-        if let Ok(mut guard) = self.state_cache.lock() {
-            guard.scanning = scanning;
-        }
-    }
-
-    fn last_error(&self) -> Option<String> {
-        self.state_cache
-            .lock()
-            .ok()
-            .and_then(|guard| guard.last_error.clone())
-    }
-
-    fn set_last_error(&self, err: Option<String>) {
-        if let Ok(mut guard) = self.state_cache.lock() {
-            guard.last_error = err;
-        }
-    }
-
-    fn emit_state(&self, state: WifiState) {
-        let _ = self.tx.send(BackendEvent::WifiUpdated(state));
-    }
-
-    fn emit_unavailable(&self) {
-        self.set_station(None);
-        self.set_scanning(false);
-        self.set_last_error(None);
-        self.emit_state(WifiState::default());
-    }
-
-    fn emit_error(&self, message: String) {
-        self.set_last_error(Some(message.clone()));
-        let _ = self.tx.send(BackendEvent::WifiError(message));
-    }
-
-    async fn ensure_agent_registered(&self) -> Result<(), BackendError> {
-        let Some(conn) = self.connection.clone() else {
-            return Err(BackendError::Unavailable(
-                "system D-Bus connection unavailable".into(),
-            ));
-        };
-
-        let _guard = self.agent_lock.lock().await;
-
-        if !self.agent_exported.load(Ordering::Acquire) {
-            let agent = IwdAgent {
-                connection: conn.clone(),
-                tx: self.tx.clone(),
-                registered: Arc::clone(&self.agent_registered),
-            };
-            match conn.object_server().at(AGENT_OBJECT_PATH, agent).await {
-                Ok(_) => {
-                    self.agent_exported.store(true, Ordering::Release);
-                }
-                Err(err) => {
-                    return Err(BackendError::Dbus(format!(
-                        "failed to export iwd agent at {AGENT_OBJECT_PATH}: {err}"
-                    )));
-                }
-            }
-        }
-
-        if self.agent_registered.load(Ordering::Acquire) {
-            return Ok(());
-        }
-
-        let manager_path = ObjectPath::try_from(IWD_AGENT_MANAGER_PATH)
-            .map_err(|err| BackendError::Dbus(err.to_string()))?;
-        let proxy = build_iwd_proxy(&conn, manager_path, IWD_AGENT_MANAGER_IFACE).await?;
-
-        let agent_path = ObjectPath::try_from(AGENT_OBJECT_PATH)
-            .map_err(|err| BackendError::Dbus(err.to_string()))?;
-
-        match proxy
-            .call::<_, _, ()>("RegisterAgent", &(agent_path,))
-            .await
-        {
-            Ok(()) => {
-                self.agent_registered.store(true, Ordering::Release);
-                Ok(())
-            }
-            Err(err) if is_dbus_error(&err, IWD_ERR_ALREADY_EXISTS) => {
-                self.agent_registered.store(true, Ordering::Release);
-                Ok(())
-            }
-            Err(err) => Err(BackendError::Dbus(err.to_string())),
-        }
-    }
-
-    async fn rediscover_and_emit(&self, clear_error: bool) -> Option<StationPaths> {
-        let Some(conn) = self.connection.clone() else {
-            self.emit_unavailable();
-            return None;
-        };
-
-        if clear_error {
-            self.set_last_error(None);
-        }
-
-        let objects = match get_managed_objects(&conn).await {
-            Ok(objects) => objects,
-            Err(err) => {
-                if is_service_missing(&err) {
-                    log::debug!("iwd service not present on system D-Bus: {err}");
-                } else {
-                    log::warn!("failed to query iwd managed objects: {err}");
-                }
-                self.agent_registered.store(false, Ordering::Release);
-                self.emit_unavailable();
-                return None;
-            }
-        };
-
-        let current = self.current_station();
-        let Some(paths) = find_station_paths(&objects, current.as_ref()) else {
-            log::debug!("no iwd station device found");
-            self.emit_unavailable();
-            return None;
-        };
-
-        self.set_station(Some(paths.clone()));
-        let state = self.build_wifi_state(&conn, &paths, &objects).await;
-        self.emit_state(state);
-        Some(paths)
-    }
-
-    async fn build_wifi_state(
-        &self,
-        conn: &Connection,
-        paths: &StationPaths,
-        objects: &ManagedObjects,
-    ) -> WifiState {
-        let device_props = objects
-            .get(&paths.device_path)
-            .and_then(|ifaces| ifaces.get(IWD_DEVICE_IFACE));
-        let station_props = objects
-            .get(&paths.station_path)
-            .and_then(|ifaces| ifaces.get(IWD_STATION_IFACE));
-
-        let powered = device_props
-            .and_then(|p| get_bool(p, "Powered"))
-            .unwrap_or(false);
-        let scanning = if powered {
-            station_props
-                .and_then(|p| get_bool(p, "Scanning"))
-                .unwrap_or(false)
-        } else {
-            false
-        };
-        let connected_path = if powered {
-            station_props.and_then(|p| get_object_path_str(p, "ConnectedNetwork"))
-        } else {
-            None
-        };
-
-        self.set_scanning(scanning);
-
-        if !powered {
-            self.set_last_error(None);
-            return WifiState {
-                available: true,
-                powered: false,
-                scanning: false,
-                connected_ssid: None,
-                signal_strength: 0,
-                last_error: None,
-                networks: Vec::new(),
-            };
-        }
-
-        let ordered = match station_proxy(conn, paths.station_path.as_ref()).await {
-            Ok(proxy) => match proxy
-                .call::<_, _, Vec<(OwnedObjectPath, i16)>>("GetOrderedNetworks", &())
-                .await
-            {
-                Ok(list) => list,
-                Err(err) => {
-                    log::debug!("iwd Station.GetOrderedNetworks failed: {err}");
-                    Vec::new()
-                }
-            },
-            Err(err) => {
-                log::warn!("failed to create iwd Station proxy: {err}");
-                Vec::new()
-            }
-        };
-
-        let mut raw_networks = Vec::with_capacity(ordered.len());
-        for (net_path, raw_signal) in ordered {
-            let props = objects
-                .get(&net_path)
-                .and_then(|ifaces| ifaces.get(IWD_NETWORK_IFACE));
-            let network = match props {
-                Some(map) => build_network_from_props(
-                    net_path.as_str(),
-                    raw_signal,
-                    map,
-                    connected_path.as_deref(),
-                ),
-                None => match fetch_network_properties(conn, net_path.as_ref()).await {
-                    Some(fetched) => build_network_from_props(
-                        net_path.as_str(),
-                        raw_signal,
-                        &fetched,
-                        connected_path.as_deref(),
-                    ),
-                    None => continue,
-                },
-            };
-            raw_networks.push(network);
-        }
-
-        let networks = normalize_networks(raw_networks);
-        let (connected_ssid, signal_strength) =
-            if let Some(connected) = networks.iter().find(|n| n.connected) {
-                (Some(connected.ssid.clone()), connected.signal)
-            } else if let Some(ref conn_path) = connected_path {
-                let ssid = OwnedObjectPath::try_from(conn_path.as_str())
-                    .ok()
-                    .and_then(|path| objects.get(&path))
-                    .and_then(|ifaces| ifaces.get(IWD_NETWORK_IFACE))
-                    .and_then(|p| get_str(p, "Name").map(str::to_owned));
-                let resolved = match ssid {
-                    Some(name) if !name.trim().is_empty() => Some(name),
-                    _ => match ObjectPath::try_from(conn_path.as_str()) {
-                        Ok(path) => {
-                            let name = resolve_network_ssid(conn, path).await;
-                            if name.is_empty() || name == "Wi-Fi" {
-                                None
-                            } else {
-                                Some(name)
-                            }
-                        }
-                        Err(_) => None,
-                    },
-                };
-                (resolved, 0)
-            } else {
-                (None, 0)
-            };
-
-        if connected_ssid.is_some() {
-            self.set_last_error(None);
-        }
-
-        WifiState {
-            available: true,
-            powered: true,
-            scanning,
-            connected_ssid,
-            signal_strength,
-            last_error: self.last_error(),
-            networks,
-        }
-    }
-}
-
-async fn run_event_loop(conn: Connection, shared: Arc<IwdShared>) {
-    let mut owner_stream = match DBusProxy::new(&conn).await {
-        Ok(dbus) => match dbus
-            .receive_name_owner_changed_with_args(&[(0, IWD_SERVICE)])
-            .await
-        {
-            Ok(stream) => Some(stream),
-            Err(err) => {
-                log::warn!("failed to watch iwd NameOwnerChanged: {err}");
-                None
-            }
-        },
-        Err(err) => {
-            log::warn!("failed to create DBusProxy: {err}");
-            None
-        }
+fn is_relevant_change((interface, changed, invalidated): PropertiesChanged) -> bool {
+    let relevant: &[&str] = match interface.as_str() {
+        DEVICE_IFACE => &["Mode", "Powered"],
+        STATION_IFACE => &["Scanning", "State", "ConnectedNetwork"],
+        NETWORK_IFACE => &["KnownNetwork"],
+        _ => &[],
     };
-
-    let (mut added_stream, mut removed_stream): (
-        Option<InterfacesAddedStream>,
-        Option<InterfacesRemovedStream>,
-    ) = match object_manager_proxy(&conn).await {
-        Ok(om) => (
-            om.receive_interfaces_added().await.ok(),
-            om.receive_interfaces_removed().await.ok(),
-        ),
-        Err(err) => {
-            log::warn!("failed to create iwd ObjectManager proxy: {err}");
-            (None, None)
-        }
-    };
-
-    let mut active_paths = shared.current_station();
-    let (mut device_props_stream, mut station_props_stream) =
-        subscribe_station_streams(&conn, active_paths.as_ref()).await;
-
-    loop {
-        tokio::select! {
-            item = next_opt(&mut owner_stream) => {
-                let Some(signal) = item else {
-                    owner_stream = None;
-                    continue;
-                };
-                let Ok(args) = signal.args() else {
-                    continue;
-                };
-                if args.new_owner().is_some() {
-                    shared.agent_registered.store(false, Ordering::Release);
-                    let _ = shared.ensure_agent_registered().await;
-                    let next_paths = shared.rediscover_and_emit(false).await;
-                    if next_paths != active_paths {
-                        active_paths = next_paths;
-                        let (dev, sta) = subscribe_station_streams(&conn, active_paths.as_ref()).await;
-                        device_props_stream = dev;
-                        station_props_stream = sta;
-                    }
-                } else {
-                    shared.agent_registered.store(false, Ordering::Release);
-                    active_paths = None;
-                    device_props_stream = None;
-                    station_props_stream = None;
-                    shared.emit_unavailable();
-                }
-            }
-            item = next_opt(&mut added_stream) => {
-                let Some(signal) = item else {
-                    added_stream = None;
-                    continue;
-                };
-                let Ok(args) = signal.args() else {
-                    continue;
-                };
-                let ifaces = args.interfaces_and_properties();
-                if ifaces.contains_key(IWD_AGENT_MANAGER_IFACE) {
-                    let _ = shared.ensure_agent_registered().await;
-                }
-                // `iwd` re-creates `Station` on the active device after it is powered back on.
-                let adds_station = ifaces.contains_key(IWD_STATION_IFACE)
-                    || (active_paths.is_none() && ifaces.contains_key(IWD_DEVICE_IFACE));
-                if adds_station {
-                    let _ = shared.ensure_agent_registered().await;
-                    let next_paths = shared.rediscover_and_emit(false).await;
-                    if next_paths != active_paths {
-                        active_paths = next_paths;
-                        let (dev, sta) = subscribe_station_streams(&conn, active_paths.as_ref()).await;
-                        device_props_stream = dev;
-                        station_props_stream = sta;
-                    }
-                } else if active_paths.is_some()
-                    && ifaces.contains_key(IWD_NETWORK_IFACE)
-                    && !shared.is_scanning()
-                {
-                    let _ = shared.rediscover_and_emit(false).await;
-                }
-            }
-            item = next_opt(&mut removed_stream) => {
-                let Some(signal) = item else {
-                    removed_stream = None;
-                    continue;
-                };
-                let Ok(args) = signal.args() else {
-                    continue;
-                };
-                let removed_path = args.object_path();
-                let removed_ifaces = args.interfaces();
-                let lost_active = active_paths.as_ref().is_some_and(|paths| {
-                    (*removed_path == paths.device_path.as_ref()
-                        && removed_ifaces.iter().any(|i| i.as_str() == IWD_DEVICE_IFACE))
-                        || (*removed_path == paths.station_path.as_ref()
-                            && removed_ifaces.iter().any(|i| i.as_str() == IWD_STATION_IFACE))
-                });
-                if lost_active {
-                    let next_paths = shared.rediscover_and_emit(false).await;
-                    active_paths = next_paths;
-                    let (dev, sta) = subscribe_station_streams(&conn, active_paths.as_ref()).await;
-                    device_props_stream = dev;
-                    station_props_stream = sta;
-                } else if active_paths.is_some()
-                    && removed_ifaces.iter().any(|i| i.as_str() == IWD_NETWORK_IFACE)
-                    && !shared.is_scanning()
-                {
-                    let _ = shared.rediscover_and_emit(false).await;
-                }
-            }
-            item = next_opt(&mut device_props_stream) => {
-                let Some(signal) = item else {
-                    device_props_stream = None;
-                    continue;
-                };
-                handle_properties_changed(&conn, &shared, &mut active_paths, &mut device_props_stream, &mut station_props_stream, signal).await;
-            }
-            item = next_opt(&mut station_props_stream) => {
-                let Some(signal) = item else {
-                    station_props_stream = None;
-                    continue;
-                };
-                handle_properties_changed(&conn, &shared, &mut active_paths, &mut device_props_stream, &mut station_props_stream, signal).await;
-            }
-        }
-    }
-}
-
-async fn handle_properties_changed(
-    conn: &Connection,
-    shared: &IwdShared,
-    active_paths: &mut Option<StationPaths>,
-    device_props_stream: &mut Option<PropertiesChangedStream>,
-    station_props_stream: &mut Option<PropertiesChangedStream>,
-    signal: zbus::fdo::PropertiesChanged,
-) {
-    let Ok(args) = signal.args() else {
-        return;
-    };
-    let iface = args.interface_name().as_str();
-    let changed = args.changed_properties();
-    let invalidated = args.invalidated_properties();
-
-    let has_key = |key: &str| changed.contains_key(key) || invalidated.contains(&key);
-
-    if iface == IWD_DEVICE_IFACE {
-        if has_key("Mode") {
-            let next_paths = shared.rediscover_and_emit(false).await;
-            if next_paths != *active_paths {
-                *active_paths = next_paths;
-                let (dev, sta) = subscribe_station_streams(conn, active_paths.as_ref()).await;
-                *device_props_stream = dev;
-                *station_props_stream = sta;
-            }
-        } else if has_key("Powered") {
-            let _ = shared.rediscover_and_emit(false).await;
-        }
-    } else if iface == IWD_STATION_IFACE {
-        let scanning_changed = has_key("Scanning");
-        let state_changed = has_key("State");
-        let connected_changed = has_key("ConnectedNetwork");
-        if scanning_changed || state_changed || connected_changed {
-            let _ = shared.rediscover_and_emit(false).await;
-        }
-    }
-}
-
-async fn subscribe_station_streams(
-    conn: &Connection,
-    paths: Option<&StationPaths>,
-) -> (
-    Option<PropertiesChangedStream>,
-    Option<PropertiesChangedStream>,
-) {
-    let Some(paths) = paths else {
-        return (None, None);
-    };
-
-    let dev_stream = match properties_proxy(conn, paths.device_path.as_ref()).await {
-        Ok(proxy) => proxy.receive_properties_changed().await.ok(),
-        Err(err) => {
-            log::warn!("failed to subscribe to iwd Device properties: {err}");
-            None
-        }
-    };
-
-    // In `iwd`, `Device` and `Station` normally share the same object path; avoid duplicating
-    // the signal stream when they match.
-    let sta_stream = if paths.station_path == paths.device_path {
-        None
-    } else {
-        match properties_proxy(conn, paths.station_path.as_ref()).await {
-            Ok(proxy) => proxy.receive_properties_changed().await.ok(),
-            Err(err) => {
-                log::warn!("failed to subscribe to iwd Station properties: {err}");
-                None
-            }
-        }
-    };
-
-    (dev_stream, sta_stream)
-}
-
-async fn next_opt<S>(stream: &mut Option<S>) -> Option<S::Item>
-where
-    S: StreamExt + Unpin,
-{
-    match stream {
-        Some(s) => s.next().await,
-        None => pending().await,
-    }
-}
-
-async fn object_manager_proxy(conn: &Connection) -> Result<ObjectManagerProxy<'_>, BackendError> {
-    ObjectManagerProxy::builder(conn)
-        .destination(IWD_SERVICE)
-        .and_then(|b| b.path(IWD_ROOT_PATH))
-        .map_err(|err| BackendError::Dbus(err.to_string()))?
-        .cache_properties(CacheProperties::No)
-        .build()
-        .await
-        .map_err(|err| BackendError::Dbus(err.to_string()))
-}
-
-async fn properties_proxy<'a>(
-    conn: &'a Connection,
-    path: ObjectPath<'a>,
-) -> Result<PropertiesProxy<'a>, BackendError> {
-    PropertiesProxy::builder(conn)
-        .destination(IWD_SERVICE)
-        .and_then(|b| b.path(path))
-        .map_err(|err| BackendError::Dbus(err.to_string()))?
-        .cache_properties(CacheProperties::No)
-        .build()
-        .await
-        .map_err(|err| BackendError::Dbus(err.to_string()))
-}
-
-async fn build_iwd_proxy<'a>(
-    conn: &'a Connection,
-    path: ObjectPath<'a>,
-    interface: &'static str,
-) -> Result<Proxy<'a>, BackendError> {
-    ProxyBuilder::<Proxy<'a>>::new(conn)
-        .destination(IWD_SERVICE)
-        .and_then(|b| b.path(path))
-        .and_then(|b| b.interface(interface))
-        .map_err(|err| BackendError::Dbus(err.to_string()))?
-        .cache_properties(CacheProperties::No)
-        .build()
-        .await
-        .map_err(|err| BackendError::Dbus(err.to_string()))
-}
-
-async fn station_proxy<'a>(
-    conn: &'a Connection,
-    path: ObjectPath<'a>,
-) -> Result<Proxy<'a>, BackendError> {
-    build_iwd_proxy(conn, path, IWD_STATION_IFACE).await
-}
-
-async fn get_managed_objects(conn: &Connection) -> Result<ManagedObjects, ZbusError> {
-    let om = ObjectManagerProxy::builder(conn)
-        .destination(IWD_SERVICE)?
-        .path(IWD_ROOT_PATH)?
-        .cache_properties(CacheProperties::No)
-        .build()
-        .await?;
-    Ok(om.get_managed_objects().await?)
-}
-
-async fn fetch_network_properties(
-    conn: &Connection,
-    path: ObjectPath<'_>,
-) -> Option<HashMap<String, OwnedValue>> {
-    let proxy = properties_proxy(conn, path).await.ok()?;
-    let iface = InterfaceName::from_static_str(IWD_NETWORK_IFACE).ok()?;
-    proxy.get_all(iface).await.ok()
-}
-
-async fn resolve_network_ssid(conn: &Connection, path: ObjectPath<'_>) -> String {
-    let Ok(proxy) = properties_proxy(conn, path).await else {
-        return "Wi-Fi".into();
-    };
-    let Ok(iface) = InterfaceName::from_static_str(IWD_NETWORK_IFACE) else {
-        return "Wi-Fi".into();
-    };
-    match proxy.get(iface, "Name").await {
-        Ok(val) => {
-            if let Ok(name) = String::try_from(val) {
-                if !name.trim().is_empty() {
-                    return name;
-                }
-            }
-            "Wi-Fi".into()
-        }
-        Err(err) => {
-            log::warn!("failed to read iwd Network.Name for passphrase prompt: {err}");
-            "Wi-Fi".into()
-        }
-    }
-}
-
-async fn call_unregister_agent(conn: &Connection) -> Result<(), BackendError> {
-    let manager_path = ObjectPath::try_from(IWD_AGENT_MANAGER_PATH)
-        .map_err(|err| BackendError::Dbus(err.to_string()))?;
-    let proxy = build_iwd_proxy(conn, manager_path, IWD_AGENT_MANAGER_IFACE).await?;
-    let agent_path = ObjectPath::try_from(AGENT_OBJECT_PATH)
-        .map_err(|err| BackendError::Dbus(err.to_string()))?;
-    proxy
-        .call::<_, _, ()>("UnregisterAgent", &(agent_path,))
-        .await
-        .map_err(|err| BackendError::Dbus(err.to_string()))
-}
-
-async fn unregister_and_remove_agent(
-    conn: &Connection,
-    registered: &AtomicBool,
-    was_exported: bool,
-) {
-    if registered.swap(false, Ordering::AcqRel) {
-        if let Err(err) = call_unregister_agent(conn).await {
-            log::debug!("iwd AgentManager.UnregisterAgent failed during shutdown: {err}");
-        }
-    }
-    if was_exported {
-        let _ = conn
-            .object_server()
-            .remove::<IwdAgent, _>(AGENT_OBJECT_PATH)
-            .await;
-    }
+    changed
+        .keys()
+        .chain(&invalidated)
+        .any(|name| relevant.contains(&name.as_str()))
 }
 
 /// Selects the station-mode device labbar controls.
@@ -960,109 +334,68 @@ async fn unregister_and_remove_agent(
 /// `iwd` drops the `Station` interface while a device is powered off, so a device counts by its
 /// `Mode` alone; otherwise switching Wi-Fi off would leave nothing to switch back on. Keeps
 /// `current` while it is still a station-mode device, then prefers a device that is powered on.
-fn find_station_paths(
+fn find_station_device(
     objects: &ManagedObjects,
-    current: Option<&StationPaths>,
-) -> Option<StationPaths> {
-    let is_station_device = |ifaces: &HashMap<_, HashMap<String, OwnedValue>>| {
-        ifaces
-            .get(IWD_DEVICE_IFACE)
-            .is_some_and(|props| get_str(props, "Mode") == Some("station"))
-    };
-
-    if let Some(paths) = current {
-        if objects
-            .get(&paths.device_path)
-            .is_some_and(is_station_device)
-        {
-            return Some(paths.clone());
-        }
-    }
-
+    current: Option<&OwnedObjectPath>,
+) -> Option<OwnedObjectPath> {
     objects
         .iter()
-        .filter(|(_, ifaces)| is_station_device(ifaces))
-        .min_by_key(|(path, ifaces)| (!ifaces.contains_key(IWD_STATION_IFACE), path.as_str()))
-        .map(|(path, _)| StationPaths {
-            device_path: path.clone(),
-            station_path: path.clone(),
+        .filter(|(_, interfaces)| {
+            interfaces
+                .get(DEVICE_IFACE)
+                .is_some_and(|device| property(device, "Mode") == Some("station"))
         })
+        .min_by_key(|(path, interfaces)| {
+            (
+                current != Some(path),
+                !interfaces.contains_key(STATION_IFACE),
+                path.as_str(),
+            )
+        })
+        .map(|(path, _)| path.clone())
 }
 
-fn build_network_from_props(
-    id: &str,
-    raw_signal: i16,
-    props: &HashMap<String, OwnedValue>,
-    connected_path: Option<&str>,
-) -> WifiNetwork {
-    let ssid = get_str(props, "Name").unwrap_or_default().to_owned();
-    let security = parse_iwd_security(get_str(props, "Type").unwrap_or_default());
-    let connected = get_bool(props, "Connected").unwrap_or(false) || connected_path == Some(id);
-    let known = props.contains_key("KnownNetwork");
-    WifiNetwork {
-        id: id.to_owned(),
-        ssid,
-        security,
-        signal: iwd_signal_to_percent(raw_signal),
-        connected,
-        known,
-    }
-}
+/// Puts the state together from all `iwd` objects and the networks in range of `device`.
+fn build_state(
+    objects: &ManagedObjects,
+    device: &OwnedObjectPath,
+    ordered: &[(OwnedObjectPath, i16)],
+) -> WifiState {
+    let interfaces = &objects[device];
+    let powered = property(&interfaces[DEVICE_IFACE], "Powered").unwrap_or(false);
+    let station = interfaces.get(STATION_IFACE).filter(|_| powered);
+    let connected: Option<ObjectPath> =
+        station.and_then(|station| property(station, "ConnectedNetwork"));
 
-fn get_str<'a>(props: &'a HashMap<String, OwnedValue>, key: &str) -> Option<&'a str> {
-    match props.get(key).map(|v| &**v) {
-        Some(Value::Str(s)) => Some(s.as_str()),
-        _ => None,
-    }
-}
+    let network = |path: &ObjectPath, raw_signal| {
+        let properties = objects.get(path)?.get(NETWORK_IFACE)?;
+        Some(WifiNetwork {
+            id: path.to_string(),
+            ssid: property(properties, "Name").unwrap_or_default(),
+            security: parse_iwd_security(property(properties, "Type").unwrap_or_default()),
+            signal: iwd_signal_to_percent(raw_signal),
+            connected: connected.as_ref() == Some(path),
+            known: properties.contains_key("KnownNetwork"),
+        })
+    };
+    let networks = ordered
+        .iter()
+        .filter_map(|(path, raw_signal)| network(path, *raw_signal))
+        .collect();
+    // A hidden network can be connected without being listed.
+    let connected_network = connected
+        .as_ref()
+        .and_then(|path| network(path, i16::MIN))
+        .filter(|network| !network.ssid.is_empty());
 
-fn get_bool(props: &HashMap<String, OwnedValue>, key: &str) -> Option<bool> {
-    match props.get(key).map(|v| &**v) {
-        Some(Value::Bool(b)) => Some(*b),
-        _ => None,
-    }
-}
-
-fn get_object_path_str(props: &HashMap<String, OwnedValue>, key: &str) -> Option<String> {
-    match props.get(key).map(|v| &**v) {
-        Some(Value::ObjectPath(p)) => Some(p.as_str().to_owned()),
-        _ => None,
-    }
-}
-
-fn is_dbus_error(err: &ZbusError, expected_name: &str) -> bool {
-    matches!(err, ZbusError::MethodError(name, _, _) if name.as_str() == expected_name)
-}
-
-fn is_service_missing(err: &ZbusError) -> bool {
-    match err {
-        ZbusError::MethodError(name, _, _) => {
-            name.as_str() == "org.freedesktop.DBus.Error.ServiceUnknown"
-                || name.as_str() == "org.freedesktop.DBus.Error.NameHasNoOwner"
-        }
-        ZbusError::FDO(fdo_err) => matches!(
-            fdo_err.as_ref(),
-            FdoError::ServiceUnknown(_) | FdoError::NameHasNoOwner(_)
-        ),
-        _ => false,
-    }
-}
-
-fn format_iwd_error(err: &ZbusError) -> String {
-    match err {
-        ZbusError::MethodError(name, detail, _) => {
-            if let Some(msg) = detail {
-                if !msg.trim().is_empty() {
-                    return msg.clone();
-                }
-            }
-            name.as_str()
-                .rsplit('.')
-                .next()
-                .unwrap_or("Connection failed")
-                .to_owned()
-        }
-        other => other.to_string(),
+    WifiState {
+        available: true,
+        powered,
+        scanning: station
+            .and_then(|station| property(station, "Scanning"))
+            .unwrap_or(false),
+        connected_ssid: connected_network.map(|network| network.ssid),
+        networks: normalize_networks(networks),
     }
 }
 
@@ -1103,12 +436,7 @@ pub fn normalize_networks(raw: Vec<WifiNetwork>) -> Vec<WifiNetwork> {
     }
 
     let mut result: Vec<WifiNetwork> = by_ssid.into_values().collect();
-    result.sort_by(|a, b| {
-        b.connected
-            .cmp(&a.connected)
-            .then_with(|| b.signal.cmp(&a.signal))
-            .then_with(|| a.ssid.cmp(&b.ssid))
-    });
+    sort_networks(&mut result);
     result
 }
 
@@ -1119,7 +447,7 @@ fn should_replace_network(existing: &WifiNetwork, candidate: &WifiNetwork) -> bo
 
 #[cfg(test)]
 mod tests {
-    use zbus::names::OwnedInterfaceName;
+    use zbus::names::InterfaceName;
 
     use super::*;
 
@@ -1231,67 +559,120 @@ mod tests {
 
     /// Builds a managed device object, with a `Station` interface only while powered (as `iwd` does).
     fn add_device(objects: &mut ManagedObjects, path: &str, mode: &str, powered: bool) {
-        let props = HashMap::from([
-            ("Mode".to_owned(), owned(Value::from(mode))),
-            ("Powered".to_owned(), owned(Value::from(powered))),
-        ]);
-        let mut ifaces = HashMap::from([(iface(IWD_DEVICE_IFACE), props)]);
+        let device = [
+            ("Mode", Variant::from(mode)),
+            ("Powered", Variant::from(powered)),
+        ];
+        add_object(objects, path, DEVICE_IFACE, device);
+        let station = [("Scanning", Variant::from(false))];
         if powered && mode == "station" {
-            ifaces.insert(iface(IWD_STATION_IFACE), HashMap::new());
+            add_object(objects, path, STATION_IFACE, station);
+        } else if let Some(interfaces) = objects.get_mut(&path_of(path)) {
+            interfaces.remove(STATION_IFACE);
         }
-        objects.insert(OwnedObjectPath::try_from(path).unwrap(), ifaces);
     }
 
-    fn owned(value: Value<'_>) -> OwnedValue {
-        value.try_to_owned().unwrap()
-    }
-
-    fn iface(name: &'static str) -> OwnedInterfaceName {
-        InterfaceName::from_static_str(name).unwrap().into()
-    }
-
-    fn device_path(paths: Option<StationPaths>) -> Option<String> {
-        paths.map(|paths| paths.device_path.as_str().to_owned())
-    }
-
-    #[test]
-    fn find_station_paths_keeps_powered_off_device() {
-        let mut objects = ManagedObjects::new();
-        add_device(&mut objects, "/phy0/ap", "ap", true);
-        assert_eq!(find_station_paths(&objects, None), None);
-
-        add_device(&mut objects, "/phy0/wlan0", "station", false);
-        assert_eq!(
-            device_path(find_station_paths(&objects, None)).as_deref(),
-            Some("/phy0/wlan0")
+    fn add_object<const N: usize>(
+        objects: &mut ManagedObjects,
+        path: &str,
+        interface: &'static str,
+        properties: [(&str, Variant<'_>); N],
+    ) {
+        let properties = properties
+            .into_iter()
+            .map(|(name, value)| (name.to_owned(), value.try_into_owned().unwrap()))
+            .collect();
+        objects.entry(path_of(path)).or_default().insert(
+            InterfaceName::from_static_str(interface).unwrap().into(),
+            properties,
         );
     }
 
+    fn path_of(path: &str) -> OwnedObjectPath {
+        OwnedObjectPath::try_from(path).unwrap()
+    }
+
+    fn found_device(objects: &ManagedObjects, current: Option<&str>) -> Option<String> {
+        find_station_device(objects, current.map(path_of).as_ref()).map(|path| path.to_string())
+    }
+
     #[test]
-    fn find_station_paths_prefers_current_then_powered_device() {
+    fn find_station_device_keeps_powered_off_device() {
+        let mut objects = ManagedObjects::new();
+        add_device(&mut objects, "/phy0/ap", "ap", true);
+        assert_eq!(found_device(&objects, None), None);
+
+        add_device(&mut objects, "/phy0/wlan0", "station", false);
+        assert_eq!(found_device(&objects, None).as_deref(), Some("/phy0/wlan0"));
+    }
+
+    #[test]
+    fn find_station_device_prefers_current_then_powered_device() {
         let mut objects = ManagedObjects::new();
         add_device(&mut objects, "/phy0/wlan0", "station", false);
         add_device(&mut objects, "/phy1/wlan1", "station", true);
-
-        let selected = find_station_paths(&objects, None);
-        assert_eq!(
-            device_path(selected.clone()).as_deref(),
-            Some("/phy1/wlan1")
-        );
+        let current = Some("/phy1/wlan1");
+        assert_eq!(found_device(&objects, None).as_deref(), current);
 
         // Switching the selected device off must not jump to another one.
         add_device(&mut objects, "/phy0/wlan0", "station", true);
         add_device(&mut objects, "/phy1/wlan1", "station", false);
-        assert_eq!(
-            device_path(find_station_paths(&objects, selected.as_ref())).as_deref(),
-            Some("/phy1/wlan1")
-        );
+        assert_eq!(found_device(&objects, current).as_deref(), current);
 
         // Once it leaves station mode, the other device takes over.
         add_device(&mut objects, "/phy1/wlan1", "ap", true);
         assert_eq!(
-            device_path(find_station_paths(&objects, selected.as_ref())).as_deref(),
+            found_device(&objects, current).as_deref(),
             Some("/phy0/wlan0")
         );
+    }
+
+    #[test]
+    fn build_state_reads_networks_and_a_hidden_connection() {
+        let mut objects = ManagedObjects::new();
+        add_device(&mut objects, "/wlan0", "station", true);
+        let known = [
+            ("Name", Variant::from("Home")),
+            ("Type", Variant::from("psk")),
+            ("KnownNetwork", Variant::from("/home_psk")),
+        ];
+        let hidden = [
+            ("Name", Variant::from("Hidden")),
+            ("Type", Variant::from("8021x")),
+        ];
+        add_object(&mut objects, "/wlan0/home", NETWORK_IFACE, known);
+        add_object(&mut objects, "/wlan0/hidden", NETWORK_IFACE, hidden);
+        let device = path_of("/wlan0");
+        let ordered = [(path_of("/wlan0/home"), -6000), (path_of("/gone"), -5000)];
+
+        let mut home = make_net("/wlan0/home", "Home", WifiSecurity::Psk, 50, false, true);
+        let state = build_state(&objects, &device, &ordered);
+        assert!(state.available && state.powered && !state.scanning);
+        assert_eq!(state.connected_ssid, None);
+        assert_eq!(state.networks, [home.clone()]);
+
+        let connect = |objects: &mut ManagedObjects, path| {
+            let network = Variant::from(path_of(path));
+            add_object(
+                objects,
+                "/wlan0",
+                STATION_IFACE,
+                [("ConnectedNetwork", network)],
+            );
+        };
+        connect(&mut objects, "/wlan0/home");
+        home.connected = true;
+        let state = build_state(&objects, &device, &ordered);
+        assert_eq!(state.connected_ssid.as_deref(), Some("Home"));
+        assert_eq!(state.networks, [home]);
+
+        connect(&mut objects, "/wlan0/hidden");
+        let state = build_state(&objects, &device, &ordered);
+        assert_eq!(state.connected_ssid.as_deref(), Some("Hidden"));
+
+        add_device(&mut objects, "/wlan0", "station", false);
+        let state = build_state(&objects, &device, &[]);
+        assert!(state.available && !state.powered);
+        assert_eq!(state.connected_ssid, None);
     }
 }

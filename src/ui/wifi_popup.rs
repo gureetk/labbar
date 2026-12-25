@@ -2,7 +2,7 @@ use smithay_client_toolkit::seat::pointer::BTN_LEFT;
 use tiny_skia::PixmapMut;
 
 use crate::backends::{WifiNetwork, WifiSecurity};
-use crate::render::{fill_rounded_rect, stroke_rounded_rect, text::TextRenderer};
+use crate::render::{fill_rounded_rect, text::TextRenderer};
 use crate::state::{AppState, Rect, UiAction};
 use crate::ui::{PopupOutcome, PopupView, widgets};
 
@@ -16,7 +16,6 @@ const BODY_TOP: f32 = HEADER_HEIGHT + DIVIDER_HEIGHT;
 const BODY_PAD_TOP: f32 = 6.0;
 const BODY_PAD_BOTTOM: f32 = 8.0;
 const EMPTY_BODY_HEIGHT: f32 = 40.0;
-const ERROR_BANNER_HEIGHT: f32 = 28.0;
 const ERROR_BANNER_GAP: f32 = 6.0;
 const ROW_HEIGHT: f32 = 34.0;
 const ROW_VISUAL_INSET_Y: f32 = 1.0;
@@ -91,43 +90,15 @@ fn compute_layout(state: &AppState) -> WifiLayout {
 
     let content_w = (w - widgets::POPUP_PADDING * 2.0).max(0.0);
 
-    if !state.wifi.available || !state.wifi.powered {
-        let height = (BODY_TOP + BODY_PAD_TOP + EMPTY_BODY_HEIGHT + BODY_PAD_BOTTOM).ceil() as u32;
-        return WifiLayout {
-            width: POPUP_WIDTH,
-            height: height.min(POPUP_MAX_HEIGHT),
-            toggle_rect,
-            scan_rect,
-            error_rect: None,
-            viewport: Rect::new(
-                1.0,
-                BODY_TOP + BODY_PAD_TOP,
-                (w - 2.0).max(0.0),
-                EMPTY_BODY_HEIGHT,
-            ),
-            content_height: 0.0,
-            has_list: false,
-        };
-    }
-
     let mut body_y = BODY_TOP + BODY_PAD_TOP;
-    let error_rect = state
-        .wifi
-        .last_error
-        .as_deref()
-        .filter(|msg| !msg.is_empty())
-        .map(|_| {
-            let rect = Rect::new(
-                widgets::POPUP_PADDING,
-                body_y,
-                content_w,
-                ERROR_BANNER_HEIGHT,
-            );
-            body_y += ERROR_BANNER_HEIGHT + ERROR_BANNER_GAP;
-            rect
-        });
+    let error_rect = state.popup_error.as_ref().map(|_| {
+        let height = widgets::ERROR_BANNER_HEIGHT;
+        let rect = Rect::new(widgets::POPUP_PADDING, body_y, content_w, height);
+        body_y += height + ERROR_BANNER_GAP;
+        rect
+    });
 
-    if state.wifi.networks.is_empty() {
+    if !state.wifi.available || !state.wifi.powered || state.wifi.networks.is_empty() {
         let height = (body_y + EMPTY_BODY_HEIGHT + BODY_PAD_BOTTOM).ceil() as u32;
         return WifiLayout {
             width: POPUP_WIDTH,
@@ -236,7 +207,7 @@ impl WifiPopup {
             &font.family,
             title_size,
             true,
-            colors.fg_color(),
+            colors.fg,
             scale,
         );
 
@@ -248,7 +219,7 @@ impl WifiPopup {
                 pixmap,
                 layout.scan_rect,
                 widgets::ROW_RADIUS,
-                colors.accent_color().with_alpha(tint),
+                colors.accent.with_alpha(tint),
                 scale,
             );
         } else if scan_hovered {
@@ -256,16 +227,16 @@ impl WifiPopup {
                 pixmap,
                 layout.scan_rect,
                 widgets::ROW_RADIUS,
-                colors.hover_color(),
+                colors.hover,
                 scale,
             );
         }
         let scan_color = if state.wifi.scanning && scan_enabled {
-            colors.accent_color()
+            colors.accent
         } else if scan_enabled {
-            colors.fg_color()
+            colors.fg
         } else {
-            colors.muted_color().with_alpha(0.5)
+            colors.muted.with_alpha(0.5)
         };
         text.draw_text_centered(
             pixmap,
@@ -319,11 +290,11 @@ impl WifiPopup {
         let max_bar_h = SIGNAL_BAR_HEIGHTS[SIGNAL_BAR_COUNT - 1];
         let baseline_y = row_rect.y + (row_rect.height + max_bar_h) * 0.5;
         let lit_color = if net.connected {
-            colors.accent_color()
+            colors.accent
         } else {
-            colors.fg_color()
+            colors.fg
         };
-        let unlit_color = colors.muted_color().with_alpha(0.30);
+        let unlit_color = colors.muted.with_alpha(0.30);
 
         for (i, &bar_h) in SIGNAL_BAR_HEIGHTS.iter().enumerate() {
             let bx = signal_x + (i as f32) * (SIGNAL_BAR_WIDTH + SIGNAL_BAR_GAP);
@@ -358,7 +329,7 @@ impl WifiPopup {
                 &font.icon_family,
                 font.size - 1.0,
                 true,
-                colors.green_color(),
+                colors.green,
                 scale,
             );
             right_x -= CHECK_SLOT_WIDTH + BADGE_GAP;
@@ -377,7 +348,7 @@ impl WifiPopup {
                 &font.icon_family,
                 font.size - 2.0,
                 true,
-                colors.muted_color(),
+                colors.muted,
                 scale,
             );
             right_x -= LOCK_SLOT_WIDTH + BADGE_GAP;
@@ -398,7 +369,7 @@ impl WifiPopup {
                 &font.family,
                 font.size,
                 net.connected,
-                colors.fg_color(),
+                colors.fg,
                 scale,
             );
         }
@@ -445,88 +416,30 @@ impl PopupView for WifiPopup {
         let colors = &state.theme.colors;
         let font = &state.theme.font;
 
-        if !state.wifi.available {
+        if let (Some(rect), Some(error)) = (layout.error_rect, &state.popup_error) {
+            widgets::draw_error_banner(pixmap, text, rect, error, &state.theme, scale);
+        }
+
+        let message = if !state.wifi.available {
+            Some("Wi-Fi is unavailable")
+        } else if !state.wifi.powered {
+            Some("Wi-Fi is turned off")
+        } else if !state.wifi.networks.is_empty() {
+            None
+        } else if state.wifi.scanning {
+            Some("Scanning...")
+        } else {
+            Some("No networks found")
+        };
+        if let Some(message) = message {
             text.draw_text_centered(
                 pixmap,
-                "Wi-Fi backend unavailable",
+                message,
                 layout.viewport,
                 &font.family,
                 font.size - 0.5,
                 false,
-                colors.muted_color(),
-                scale,
-            );
-            return;
-        }
-
-        if !state.wifi.powered {
-            text.draw_text_centered(
-                pixmap,
-                "Wi-Fi is turned off",
-                layout.viewport,
-                &font.family,
-                font.size - 0.5,
-                false,
-                colors.muted_color(),
-                scale,
-            );
-            return;
-        }
-
-        if let (Some(banner_rect), Some(err_msg)) = (
-            layout.error_rect,
-            state
-                .wifi
-                .last_error
-                .as_deref()
-                .filter(|msg| !msg.is_empty()),
-        ) {
-            fill_rounded_rect(
-                pixmap,
-                banner_rect,
-                widgets::ROW_RADIUS,
-                colors.red_color().with_alpha(0.14),
-                scale,
-            );
-            stroke_rounded_rect(
-                pixmap,
-                banner_rect,
-                widgets::ROW_RADIUS,
-                1.0,
-                colors.red_color().with_alpha(0.45),
-                scale,
-            );
-            let err_size = font.size - 1.5;
-            let (_, err_h) = text.measure_line(err_msg, &font.family, err_size, false, scale);
-            let err_y = banner_rect.y + (banner_rect.height - err_h) * 0.5;
-            text.draw_text(
-                pixmap,
-                err_msg,
-                banner_rect.x + 8.0,
-                err_y,
-                Some((banner_rect.width - 16.0).max(0.0)),
-                &font.family,
-                err_size,
-                false,
-                colors.red_color(),
-                scale,
-            );
-        }
-
-        if state.wifi.networks.is_empty() {
-            let msg = if state.wifi.scanning {
-                "Scanning..."
-            } else {
-                "No networks found"
-            };
-            text.draw_text_centered(
-                pixmap,
-                msg,
-                layout.viewport,
-                &font.family,
-                font.size - 0.5,
-                false,
-                colors.muted_color(),
+                colors.muted,
                 scale,
             );
             return;
@@ -594,7 +507,6 @@ impl PopupView for WifiPopup {
                 Some(net) => vec![UiAction::WifiConnect {
                     id: net.id.clone(),
                     ssid: net.ssid.clone(),
-                    requires_password: !net.known && net.security != WifiSecurity::Open,
                 }],
                 None => Vec::new(),
             },
@@ -613,10 +525,8 @@ impl PopupView for WifiPopup {
             .set_heights(layout.content_height, layout.viewport.height);
 
         let scrolled = self.scroll.scroll_by(dy);
-        if scrolled {
-            if let Some((px, py)) = self.last_pointer {
-                self.hovered = self.hit_test(&layout, px, py, state);
-            }
+        if scrolled && let Some((px, py)) = self.last_pointer {
+            self.hovered = self.hit_test(&layout, px, py, state);
         }
         PopupOutcome {
             dirty: scrolled,
@@ -760,7 +670,6 @@ mod tests {
             vec![UiAction::WifiConnect {
                 id: "/net/2".to_owned(),
                 ssid: "Network-2".to_owned(),
-                requires_password: true,
             }]
         );
 
@@ -827,7 +736,6 @@ mod tests {
             vec![UiAction::WifiConnect {
                 id: "/unk_psk".to_owned(),
                 ssid: "SecretAP".to_owned(),
-                requires_password: true,
             }]
         );
         assert_eq!(
@@ -835,7 +743,6 @@ mod tests {
             vec![UiAction::WifiConnect {
                 id: "/known_psk".to_owned(),
                 ssid: "HomeAP".to_owned(),
-                requires_password: false,
             }]
         );
         assert_eq!(
@@ -843,7 +750,6 @@ mod tests {
             vec![UiAction::WifiConnect {
                 id: "/open".to_owned(),
                 ssid: "CafeWiFi".to_owned(),
-                requires_password: false,
             }]
         );
         assert_eq!(
@@ -851,7 +757,6 @@ mod tests {
             vec![UiAction::WifiConnect {
                 id: "/ent".to_owned(),
                 ssid: "CorpNet".to_owned(),
-                requires_password: true,
             }]
         );
     }
@@ -897,8 +802,9 @@ mod tests {
         let mut unavail = AppState::new(Theme::default(), Local::now());
         unavail.wifi.available = false;
 
-        // 2. Powered off
+        // 2. Powered off, and turning it on did not work
         let mut off = AppState::new(Theme::default(), Local::now());
+        off.popup_error = Some("Blocked by the airplane mode switch".to_owned());
         off.wifi.available = true;
         off.wifi.powered = false;
 
@@ -908,12 +814,12 @@ mod tests {
 
         // 4. Error banner (empty networks)
         let mut error_empty = base_wifi_state();
-        error_empty.wifi.last_error = Some("Association failed: invalid passphrase".to_owned());
+        error_empty.popup_error = Some("Association failed: invalid passphrase".to_owned());
 
         // 5. Populated scrollable list with error banner and hovered row
         let mut populated = populated_state(16);
         populated.wifi.scanning = true;
-        populated.wifi.last_error = Some("Scan throttled".to_owned());
+        populated.popup_error = Some("Scan throttled".to_owned());
         populated.wifi.networks[3].ssid =
             "VeryLongNetworkNameThatMustClipBeforeLockAndCheckBadges".to_owned();
         populated.wifi.networks[3].security = WifiSecurity::Enterprise;

@@ -18,7 +18,7 @@ pub struct PopupOutcome {
     pub actions: Vec<UiAction>,
 }
 
-/// Frozen UI contract implemented by every integrated popover (Milestone 3).
+/// What every popover implements.
 pub trait PopupView {
     /// Logical `(width, height)` in pixels for `xdg_positioner` and shm buffer sizing.
     fn desired_size(&self, state: &AppState) -> (u32, u32);
