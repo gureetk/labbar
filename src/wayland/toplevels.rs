@@ -37,9 +37,8 @@ pub fn decide_toggle_action(activated: bool, minimized: bool) -> ToggleAction {
 pub fn parse_toplevel_state(bytes: &[u8]) -> (bool, bool) {
     let mut activated = false;
     let mut minimized = false;
-    for chunk in bytes.chunks_exact(4) {
-        let raw = u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-        match zwlr_foreign_toplevel_handle_v1::State::try_from(raw) {
+    for &chunk in bytes.as_chunks::<4>().0 {
+        match zwlr_foreign_toplevel_handle_v1::State::try_from(u32::from_ne_bytes(chunk)) {
             Ok(zwlr_foreign_toplevel_handle_v1::State::Activated) => activated = true,
             Ok(zwlr_foreign_toplevel_handle_v1::State::Minimized) => minimized = true,
             _ => {}
