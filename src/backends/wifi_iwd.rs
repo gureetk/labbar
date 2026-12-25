@@ -12,8 +12,8 @@ use zbus::fdo::{
 };
 use zbus::names::InterfaceName;
 use zbus::proxy::{Builder as ProxyBuilder, CacheProperties};
-use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
 use zbus::{Connection, DBusError, Error as ZbusError, Proxy, interface};
+use zbus::{ObjectPath, OwnedObjectPath, OwnedVariant, Variant};
 
 use super::{
     BackendError, BackendEvent, BoxFuture, WifiBackend, WifiNetwork, WifiSecurity, WifiState,
@@ -220,9 +220,9 @@ impl WifiBackend for IwdWifiBackend {
             let proxy = properties_proxy(&conn, paths.device_path.as_ref()).await?;
             let iface = InterfaceName::from_static_str(IWD_DEVICE_IFACE)
                 .map_err(|err| BackendError::Dbus(err.to_string()))?;
-            let value = Value::from(powered);
+            let value = Variant::from(powered);
             proxy
-                .set(iface, "Powered", value)
+                .set(iface, "Powered", &value)
                 .await
                 .map_err(|err| BackendError::Dbus(err.to_string()))?;
             if !powered {
@@ -838,8 +838,7 @@ where
 async fn object_manager_proxy(conn: &Connection) -> Result<ObjectManagerProxy<'_>, BackendError> {
     ObjectManagerProxy::builder(conn)
         .destination(IWD_SERVICE)
-        .and_then(|b| b.path(IWD_ROOT_PATH))
-        .map_err(|err| BackendError::Dbus(err.to_string()))?
+        .path(IWD_ROOT_PATH)
         .cache_properties(CacheProperties::No)
         .build()
         .await
@@ -852,8 +851,7 @@ async fn properties_proxy<'a>(
 ) -> Result<PropertiesProxy<'a>, BackendError> {
     PropertiesProxy::builder(conn)
         .destination(IWD_SERVICE)
-        .and_then(|b| b.path(path))
-        .map_err(|err| BackendError::Dbus(err.to_string()))?
+        .path(path)
         .cache_properties(CacheProperties::No)
         .build()
         .await
@@ -867,9 +865,8 @@ async fn build_iwd_proxy<'a>(
 ) -> Result<Proxy<'a>, BackendError> {
     ProxyBuilder::<Proxy<'a>>::new(conn)
         .destination(IWD_SERVICE)
-        .and_then(|b| b.path(path))
-        .and_then(|b| b.interface(interface))
-        .map_err(|err| BackendError::Dbus(err.to_string()))?
+        .path(path)
+        .interface(interface)
         .cache_properties(CacheProperties::No)
         .build()
         .await
@@ -885,8 +882,8 @@ async fn station_proxy<'a>(
 
 async fn get_managed_objects(conn: &Connection) -> Result<ManagedObjects, ZbusError> {
     let om = ObjectManagerProxy::builder(conn)
-        .destination(IWD_SERVICE)?
-        .path(IWD_ROOT_PATH)?
+        .destination(IWD_SERVICE)
+        .path(IWD_ROOT_PATH)
         .cache_properties(CacheProperties::No)
         .build()
         .await?;
@@ -896,7 +893,7 @@ async fn get_managed_objects(conn: &Connection) -> Result<ManagedObjects, ZbusEr
 async fn fetch_network_properties(
     conn: &Connection,
     path: ObjectPath<'_>,
-) -> Option<HashMap<String, OwnedValue>> {
+) -> Option<HashMap<String, OwnedVariant>> {
     let proxy = properties_proxy(conn, path).await.ok()?;
     let iface = InterfaceName::from_static_str(IWD_NETWORK_IFACE).ok()?;
     proxy.get_all(iface).await.ok()
@@ -911,10 +908,10 @@ async fn resolve_network_ssid(conn: &Connection, path: ObjectPath<'_>) -> String
     };
     match proxy.get(iface, "Name").await {
         Ok(val) => {
-            if let Ok(name) = String::try_from(val) {
-                if !name.trim().is_empty() {
-                    return name;
-                }
+            if let Ok(name) = String::try_from(val)
+                && !name.trim().is_empty()
+            {
+                return name;
             }
             "Wi-Fi".into()
         }
@@ -942,10 +939,10 @@ async fn unregister_and_remove_agent(
     registered: &AtomicBool,
     was_exported: bool,
 ) {
-    if registered.swap(false, Ordering::AcqRel) {
-        if let Err(err) = call_unregister_agent(conn).await {
-            log::debug!("iwd AgentManager.UnregisterAgent failed during shutdown: {err}");
-        }
+    if registered.swap(false, Ordering::AcqRel)
+        && let Err(err) = call_unregister_agent(conn).await
+    {
+        log::debug!("iwd AgentManager.UnregisterAgent failed during shutdown: {err}");
     }
     if was_exported {
         let _ = conn
@@ -964,19 +961,18 @@ fn find_station_paths(
     objects: &ManagedObjects,
     current: Option<&StationPaths>,
 ) -> Option<StationPaths> {
-    let is_station_device = |ifaces: &HashMap<_, HashMap<String, OwnedValue>>| {
+    let is_station_device = |ifaces: &HashMap<_, HashMap<String, OwnedVariant>>| {
         ifaces
             .get(IWD_DEVICE_IFACE)
             .is_some_and(|props| get_str(props, "Mode") == Some("station"))
     };
 
-    if let Some(paths) = current {
-        if objects
+    if let Some(paths) = current
+        && objects
             .get(&paths.device_path)
             .is_some_and(is_station_device)
-        {
-            return Some(paths.clone());
-        }
+    {
+        return Some(paths.clone());
     }
 
     objects
@@ -992,7 +988,7 @@ fn find_station_paths(
 fn build_network_from_props(
     id: &str,
     raw_signal: i16,
-    props: &HashMap<String, OwnedValue>,
+    props: &HashMap<String, OwnedVariant>,
     connected_path: Option<&str>,
 ) -> WifiNetwork {
     let ssid = get_str(props, "Name").unwrap_or_default().to_owned();
@@ -1009,23 +1005,23 @@ fn build_network_from_props(
     }
 }
 
-fn get_str<'a>(props: &'a HashMap<String, OwnedValue>, key: &str) -> Option<&'a str> {
+fn get_str<'a>(props: &'a HashMap<String, OwnedVariant>, key: &str) -> Option<&'a str> {
     match props.get(key).map(|v| &**v) {
-        Some(Value::Str(s)) => Some(s.as_str()),
+        Some(Variant::Str(s)) => Some(s.as_str()),
         _ => None,
     }
 }
 
-fn get_bool(props: &HashMap<String, OwnedValue>, key: &str) -> Option<bool> {
+fn get_bool(props: &HashMap<String, OwnedVariant>, key: &str) -> Option<bool> {
     match props.get(key).map(|v| &**v) {
-        Some(Value::Bool(b)) => Some(*b),
+        Some(Variant::Bool(b)) => Some(*b),
         _ => None,
     }
 }
 
-fn get_object_path_str(props: &HashMap<String, OwnedValue>, key: &str) -> Option<String> {
+fn get_object_path_str(props: &HashMap<String, OwnedVariant>, key: &str) -> Option<String> {
     match props.get(key).map(|v| &**v) {
-        Some(Value::ObjectPath(p)) => Some(p.as_str().to_owned()),
+        Some(Variant::ObjectPath(p)) => Some(p.as_str().to_owned()),
         _ => None,
     }
 }
@@ -1051,10 +1047,10 @@ fn is_service_missing(err: &ZbusError) -> bool {
 fn format_iwd_error(err: &ZbusError) -> String {
     match err {
         ZbusError::MethodError(name, detail, _) => {
-            if let Some(msg) = detail {
-                if !msg.trim().is_empty() {
-                    return msg.clone();
-                }
+            if let Some(msg) = detail
+                && !msg.trim().is_empty()
+            {
+                return msg.clone();
             }
             name.as_str()
                 .rsplit('.')
@@ -1232,8 +1228,8 @@ mod tests {
     /// Builds a managed device object, with a `Station` interface only while powered (as `iwd` does).
     fn add_device(objects: &mut ManagedObjects, path: &str, mode: &str, powered: bool) {
         let props = HashMap::from([
-            ("Mode".to_owned(), owned(Value::from(mode))),
-            ("Powered".to_owned(), owned(Value::from(powered))),
+            ("Mode".to_owned(), owned(Variant::from(mode))),
+            ("Powered".to_owned(), owned(Variant::from(powered))),
         ]);
         let mut ifaces = HashMap::from([(iface(IWD_DEVICE_IFACE), props)]);
         if powered && mode == "station" {
@@ -1242,7 +1238,7 @@ mod tests {
         objects.insert(OwnedObjectPath::try_from(path).unwrap(), ifaces);
     }
 
-    fn owned(value: Value<'_>) -> OwnedValue {
+    fn owned(value: Variant<'_>) -> OwnedVariant {
         value.try_to_owned().unwrap()
     }
 

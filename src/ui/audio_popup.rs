@@ -700,13 +700,13 @@ impl PopupView for AudioPopup {
         let scrolled = self.scroll.scroll_by(dy);
 
         let mut hover_changed = false;
-        if self.dragging.is_none() {
-            if let Some((px, py)) = self.last_pointer {
-                let next_hover = layout.hit_test(px, py, self.scroll.offset_y);
-                if next_hover != self.hovered {
-                    self.hovered = next_hover;
-                    hover_changed = true;
-                }
+        if self.dragging.is_none()
+            && let Some((px, py)) = self.last_pointer
+        {
+            let next_hover = layout.hit_test(px, py, self.scroll.offset_y);
+            if next_hover != self.hovered {
+                self.hovered = next_hover;
+                hover_changed = true;
             }
         }
 

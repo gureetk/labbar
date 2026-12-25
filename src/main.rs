@@ -201,10 +201,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         );
         wayland.render_if_dirty(&qh);
 
-        if let Err(err) = conn.flush() {
-            if !is_would_block(&err) {
-                return Err(err.into());
-            }
+        if let Err(err) = conn.flush()
+            && !is_would_block(&err)
+        {
+            return Err(err.into());
         }
 
         if !wayland.pending_actions.is_empty() {

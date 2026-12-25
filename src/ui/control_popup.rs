@@ -129,15 +129,15 @@ struct ControlLayout {
 
 impl ControlLayout {
     fn hit_test(&self, x: f32, y: f32) -> Option<HitTarget> {
-        if let Some(row) = self.display_slider {
-            if row.hit_rect.contains(x, y) {
-                return Some(HitTarget::DisplaySlider);
-            }
+        if let Some(row) = self.display_slider
+            && row.hit_rect.contains(x, y)
+        {
+            return Some(HitTarget::DisplaySlider);
         }
-        if let Some(row) = self.kbd_slider {
-            if row.hit_rect.contains(x, y) {
-                return Some(HitTarget::KbdSlider);
-            }
+        if let Some(row) = self.kbd_slider
+            && row.hit_rect.contains(x, y)
+        {
+            return Some(HitTarget::KbdSlider);
         }
         if let Some(row) = self.taskbar_row {
             for (rect, view) in row.segments {

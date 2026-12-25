@@ -104,11 +104,11 @@ impl TextRenderer {
         let phys_size = (size * scale).max(1.0);
         let line_height = (phys_size * 1.25).ceil();
         let mut buffer = Buffer::new(&mut self.font_system, Metrics::new(phys_size, line_height));
-        buffer.set_wrap(&mut self.font_system, Wrap::None);
-        buffer.set_size(&mut self.font_system, max_width_phys, Some(line_height));
+        buffer.set_wrap(Wrap::None);
+        buffer.set_size(max_width_phys, Some(line_height));
 
         let attrs = Attrs::new().family(family).weight(weight);
-        buffer.set_text(&mut self.font_system, text, &attrs, Shaping::Advanced);
+        buffer.set_text(text, &attrs, Shaping::Advanced, None);
         buffer.shape_until_scroll(&mut self.font_system, false);
         buffer
     }

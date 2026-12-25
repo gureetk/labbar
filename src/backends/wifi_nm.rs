@@ -12,7 +12,7 @@ use tokio::task::AbortHandle;
 use zbus::Connection;
 use zbus::fdo::PropertiesProxy;
 use zbus::proxy::CacheProperties;
-use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
+use zbus::{ObjectPath, OwnedObjectPath, OwnedVariant, Variant};
 
 use crate::backends::{
     BackendError, BackendEvent, BoxFuture, WifiBackend, WifiNetwork, WifiSecurity, WifiState,
@@ -40,8 +40,7 @@ const NM_802_11_AP_SEC_KEY_MGMT_EAP_SUITE_B_192: u32 = 0x2000;
 #[zbus::proxy(
     interface = "org.freedesktop.NetworkManager",
     default_service = "org.freedesktop.NetworkManager",
-    default_path = "/org/freedesktop/NetworkManager",
-    gen_blocking = false
+    default_path = "/org/freedesktop/NetworkManager"
 )]
 trait NetworkManager {
     fn get_devices(&self) -> zbus::Result<Vec<OwnedObjectPath>>;
@@ -61,7 +60,7 @@ trait NetworkManager {
 
     fn add_and_activate_connection(
         &self,
-        connection: HashMap<&str, HashMap<&str, Value<'_>>>,
+        connection: HashMap<&str, HashMap<&str, Variant<'_>>>,
         device: &ObjectPath<'_>,
         specific_object: &ObjectPath<'_>,
     ) -> zbus::Result<(OwnedObjectPath, OwnedObjectPath)>;
@@ -69,8 +68,7 @@ trait NetworkManager {
 
 #[zbus::proxy(
     interface = "org.freedesktop.NetworkManager.Device",
-    default_service = "org.freedesktop.NetworkManager",
-    gen_blocking = false
+    default_service = "org.freedesktop.NetworkManager"
 )]
 trait NmDevice {
     #[zbus(property)]
@@ -84,8 +82,7 @@ trait NmDevice {
 
 #[zbus::proxy(
     interface = "org.freedesktop.NetworkManager.Device.Wireless",
-    default_service = "org.freedesktop.NetworkManager",
-    gen_blocking = false
+    default_service = "org.freedesktop.NetworkManager"
 )]
 trait NmWirelessDevice {
     #[zbus(property)]
@@ -94,7 +91,7 @@ trait NmWirelessDevice {
     #[zbus(property)]
     fn access_points(&self) -> zbus::Result<Vec<OwnedObjectPath>>;
 
-    fn request_scan(&self, options: HashMap<&str, Value<'_>>) -> zbus::Result<()>;
+    fn request_scan(&self, options: HashMap<&str, Variant<'_>>) -> zbus::Result<()>;
 
     #[zbus(signal)]
     fn access_point_added(&self, access_point: OwnedObjectPath) -> zbus::Result<()>;
@@ -105,8 +102,7 @@ trait NmWirelessDevice {
 
 #[zbus::proxy(
     interface = "org.freedesktop.NetworkManager.AccessPoint",
-    default_service = "org.freedesktop.NetworkManager",
-    gen_blocking = false
+    default_service = "org.freedesktop.NetworkManager"
 )]
 trait NmAccessPoint {
     #[zbus(property)]
@@ -128,8 +124,7 @@ trait NmAccessPoint {
 #[zbus::proxy(
     interface = "org.freedesktop.NetworkManager.Settings",
     default_service = "org.freedesktop.NetworkManager",
-    default_path = "/org/freedesktop/NetworkManager/Settings",
-    gen_blocking = false
+    default_path = "/org/freedesktop/NetworkManager/Settings"
 )]
 trait NmSettings {
     fn list_connections(&self) -> zbus::Result<Vec<OwnedObjectPath>>;
@@ -137,11 +132,10 @@ trait NmSettings {
 
 #[zbus::proxy(
     interface = "org.freedesktop.NetworkManager.Settings.Connection",
-    default_service = "org.freedesktop.NetworkManager",
-    gen_blocking = false
+    default_service = "org.freedesktop.NetworkManager"
 )]
 trait NmSettingsConnection {
-    fn get_settings(&self) -> zbus::Result<HashMap<String, HashMap<String, OwnedValue>>>;
+    fn get_settings(&self) -> zbus::Result<HashMap<String, HashMap<String, OwnedVariant>>>;
 }
 
 /// Snapshot of a NetworkManager access point object used by pure aggregation logic.
@@ -352,7 +346,6 @@ impl WifiBackend for NmWifiBackend {
             let (conn, device_path) = self.require_ready()?;
             let wireless = NmWirelessDeviceProxy::builder(conn)
                 .path(device_path.as_ref())
-                .map_err(dbus_err)?
                 .cache_properties(CacheProperties::No)
                 .build()
                 .await
@@ -437,7 +430,6 @@ impl WifiBackend for NmWifiBackend {
             let (conn, device_path) = self.require_ready()?;
             let device = NmDeviceProxy::builder(conn)
                 .path(device_path.as_ref())
-                .map_err(dbus_err)?
                 .cache_properties(CacheProperties::No)
                 .build()
                 .await
@@ -483,7 +475,6 @@ async fn discover_wifi_device(conn: &Connection) -> Result<Option<OwnedObjectPat
     for path in devices {
         let dev = match NmDeviceProxy::builder(conn)
             .path(path.as_ref())
-            .map_err(dbus_err)?
             .cache_properties(CacheProperties::No)
             .build()
             .await
@@ -507,29 +498,26 @@ async fn run_signal_listener(
     device_path: OwnedObjectPath,
     tx: mpsc::UnboundedSender<BackendEvent>,
 ) {
-    let nm_props = match PropertiesProxy::builder(&conn)
+    let nm_props = PropertiesProxy::builder(&conn)
         .destination(NM_SERVICE)
-        .and_then(|b| b.path(NM_PATH))
-    {
-        Ok(builder) => builder.build().await.ok(),
-        Err(_) => None,
-    };
+        .path(NM_PATH)
+        .build()
+        .await
+        .ok();
 
-    let dev_props = match PropertiesProxy::builder(&conn)
+    let dev_props = PropertiesProxy::builder(&conn)
         .destination(NM_SERVICE)
-        .and_then(|b| b.path(device_path.as_ref()))
-    {
-        Ok(builder) => builder.build().await.ok(),
-        Err(_) => None,
-    };
-
-    let wireless = match NmWirelessDeviceProxy::builder(&conn)
         .path(device_path.as_ref())
-        .map(|b| b.cache_properties(CacheProperties::No))
-    {
-        Ok(builder) => builder.build().await.ok(),
-        Err(_) => None,
-    };
+        .build()
+        .await
+        .ok();
+
+    let wireless = NmWirelessDeviceProxy::builder(&conn)
+        .path(device_path.as_ref())
+        .cache_properties(CacheProperties::No)
+        .build()
+        .await
+        .ok();
 
     let (Some(nm_props), Some(dev_props), Some(wireless)) = (nm_props, dev_props, wireless) else {
         log::warn!("failed to construct NetworkManager D-Bus signal proxies");
@@ -619,7 +607,7 @@ async fn run_signal_listener(
     }
 }
 
-fn props_contain(changed: &HashMap<&str, Value<'_>>, invalidated: &[&str], name: &str) -> bool {
+fn props_contain(changed: &HashMap<&str, Variant<'_>>, invalidated: &[&str], name: &str) -> bool {
     changed.contains_key(name) || invalidated.contains(&name)
 }
 
@@ -644,14 +632,12 @@ async fn fetch_wifi_state(
 
     let device = NmDeviceProxy::builder(conn)
         .path(device_path.as_ref())
-        .map_err(dbus_err)?
         .cache_properties(CacheProperties::No)
         .build()
         .await
         .map_err(dbus_err)?;
     let wireless = NmWirelessDeviceProxy::builder(conn)
         .path(device_path.as_ref())
-        .map_err(dbus_err)?
         .cache_properties(CacheProperties::No)
         .build()
         .await
@@ -666,12 +652,11 @@ async fn fetch_wifi_state(
         .filter(|p| !p.is_empty() && p != "/");
 
     let mut ap_paths = wireless.access_points().await.unwrap_or_default();
-    if let Some(ref active) = active_ap_path {
-        if !ap_paths.iter().any(|p| p.as_str() == active.as_str()) {
-            if let Ok(owned) = OwnedObjectPath::try_from(active.as_str()) {
-                ap_paths.push(owned);
-            }
-        }
+    if let Some(ref active) = active_ap_path
+        && !ap_paths.iter().any(|p| p.as_str() == active.as_str())
+        && let Ok(owned) = OwnedObjectPath::try_from(active.as_str())
+    {
+        ap_paths.push(owned);
     }
 
     let mut raw_aps = Vec::with_capacity(ap_paths.len());
@@ -714,7 +699,6 @@ async fn fetch_wifi_state(
 async fn read_access_point(conn: &Connection, path: &OwnedObjectPath) -> Option<RawAccessPoint> {
     let ap = NmAccessPointProxy::builder(conn)
         .path(path.as_ref())
-        .ok()?
         .cache_properties(CacheProperties::No)
         .build()
         .await
@@ -755,7 +739,6 @@ async fn resolve_connect_target(
 
     let wireless = NmWirelessDeviceProxy::builder(conn)
         .path(device_path.as_ref())
-        .map_err(dbus_err)?
         .cache_properties(CacheProperties::No)
         .build()
         .await
@@ -797,7 +780,6 @@ async fn list_saved_wifi_profiles(
 ) -> Result<HashMap<String, OwnedObjectPath>, BackendError> {
     let settings_proxy = NmSettingsProxy::builder(conn)
         .path(NM_SETTINGS_PATH)
-        .map_err(dbus_err)?
         .cache_properties(CacheProperties::No)
         .build()
         .await
@@ -809,7 +791,6 @@ async fn list_saved_wifi_profiles(
     for path in paths {
         let conn_proxy = match NmSettingsConnectionProxy::builder(conn)
             .path(path.as_ref())
-            .map_err(dbus_err)?
             .cache_properties(CacheProperties::No)
             .build()
             .await
@@ -835,7 +816,7 @@ async fn list_saved_wifi_profiles(
     Ok(profiles)
 }
 
-fn extract_saved_ssid(settings: &HashMap<String, HashMap<String, OwnedValue>>) -> Option<String> {
+fn extract_saved_ssid(settings: &HashMap<String, HashMap<String, OwnedVariant>>) -> Option<String> {
     let conn_type = settings
         .get("connection")?
         .get("type")
@@ -850,14 +831,14 @@ fn extract_saved_ssid(settings: &HashMap<String, HashMap<String, OwnedValue>>) -
 
 fn build_open_connection_settings<'a>(
     ssid: &'a str,
-) -> HashMap<&'a str, HashMap<&'a str, Value<'a>>> {
+) -> HashMap<&'a str, HashMap<&'a str, Variant<'a>>> {
     let mut connection = HashMap::new();
-    connection.insert("type", Value::from("802-11-wireless"));
-    connection.insert("id", Value::from(ssid));
+    connection.insert("type", Variant::from("802-11-wireless"));
+    connection.insert("id", Variant::from(ssid));
 
     let mut wireless = HashMap::new();
-    wireless.insert("ssid", Value::from(ssid.as_bytes().to_vec()));
-    wireless.insert("mode", Value::from("infrastructure"));
+    wireless.insert("ssid", Variant::from(ssid.as_bytes().to_vec()));
+    wireless.insert("mode", Variant::from("infrastructure"));
 
     let mut settings = HashMap::new();
     settings.insert("connection", connection);
@@ -868,12 +849,12 @@ fn build_open_connection_settings<'a>(
 fn build_psk_connection_settings<'a>(
     ssid: &'a str,
     passphrase: &'a str,
-) -> HashMap<&'a str, HashMap<&'a str, Value<'a>>> {
+) -> HashMap<&'a str, HashMap<&'a str, Variant<'a>>> {
     let mut settings = build_open_connection_settings(ssid);
 
     let mut security = HashMap::new();
-    security.insert("key-mgmt", Value::from("wpa-psk"));
-    security.insert("psk", Value::from(passphrase));
+    security.insert("key-mgmt", Variant::from("wpa-psk"));
+    security.insert("psk", Variant::from(passphrase));
 
     settings.insert("802-11-wireless-security", security);
     settings

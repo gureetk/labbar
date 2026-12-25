@@ -246,11 +246,11 @@ pub fn expand_tilde(path: &str) -> String {
 }
 
 fn expand_tilde_with_home(path: &str, home: Option<&str>) -> String {
-    if let Some(rest) = path.strip_prefix("~/") {
-        if let Some(home) = home.filter(|h| !h.is_empty()) {
-            let base = home.trim_end_matches('/');
-            return format!("{base}/{rest}");
-        }
+    if let Some(rest) = path.strip_prefix("~/")
+        && let Some(home) = home.filter(|h| !h.is_empty())
+    {
+        let base = home.trim_end_matches('/');
+        return format!("{base}/{rest}");
     }
     path.to_owned()
 }

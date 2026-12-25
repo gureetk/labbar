@@ -9,8 +9,8 @@ use zbus::fdo::{DBusProxy, ManagedObjects, ObjectManagerProxy};
 use zbus::message::Type as MessageType;
 use zbus::names::InterfaceName;
 use zbus::proxy::CacheProperties;
-use zbus::zvariant::{ObjectPath, OwnedValue, Value};
 use zbus::{Connection, DBusError, MatchRule, MessageStream};
+use zbus::{ObjectPath, OwnedVariant, Variant};
 
 use super::{
     BackendError, BackendEvent, BluetoothBackend, BluetoothDevice, BluetoothState, BoxFuture,
@@ -27,7 +27,7 @@ const PROPERTIES_IFACE: &str = "org.freedesktop.DBus.Properties";
 const AGENT_PATH: &str = "/org/labbar/bluez/agent";
 const AGENT_CAPABILITY: &str = "NoInputNoOutput";
 
-type PropertyMap = HashMap<String, OwnedValue>;
+type PropertyMap = HashMap<String, OwnedVariant>;
 type InterfaceMap = HashMap<String, PropertyMap>;
 
 /// D-Bus error returned by [`LabbarBluezAgent`] for requests the user did not start.
@@ -445,7 +445,7 @@ fn non_empty_trimmed(value: String) -> Option<String> {
 
 fn get_string(props: &PropertyMap, key: &str) -> Option<String> {
     props.get(key).and_then(|v| match &**v {
-        Value::Str(s) => Some(s.as_str().to_string()),
+        Variant::Str(s) => Some(s.as_str().to_string()),
         _ => None,
     })
 }
@@ -613,18 +613,14 @@ async fn run_watcher(inner: Arc<BluezInner>) {
 
     let obj_manager = match ObjectManagerProxy::builder(&conn)
         .destination(BLUEZ_SERVICE)
-        .and_then(|b| b.path(BLUEZ_ROOT_PATH))
+        .path(BLUEZ_ROOT_PATH)
+        .cache_properties(CacheProperties::No)
+        .build()
+        .await
     {
-        Ok(builder) => match builder.cache_properties(CacheProperties::No).build().await {
-            Ok(proxy) => proxy,
-            Err(err) => {
-                log::warn!("bluez backend failed to build ObjectManagerProxy: {err}");
-                inner.emit_if_changed(true);
-                return;
-            }
-        },
+        Ok(proxy) => proxy,
         Err(err) => {
-            log::warn!("bluez backend invalid ObjectManagerProxy target: {err}");
+            log::warn!("bluez backend failed to build ObjectManagerProxy: {err}");
             inner.emit_if_changed(true);
             return;
         }
@@ -651,9 +647,9 @@ async fn run_watcher(inner: Arc<BluezInner>) {
     let props_rule = match MatchRule::builder()
         .msg_type(MessageType::Signal)
         .sender(BLUEZ_SERVICE)
-        .and_then(|b| b.interface(PROPERTIES_IFACE))
-        .and_then(|b| b.member("PropertiesChanged"))
-        .map(|b| b.build())
+        .interface(PROPERTIES_IFACE)
+        .member("PropertiesChanged")
+        .build()
     {
         Ok(rule) => rule,
         Err(err) => {
@@ -681,8 +677,8 @@ async fn run_watcher(inner: Arc<BluezInner>) {
                 let Some(signal) = owner_evt else {
                     break;
                 };
-                if let Ok(args) = signal.args() {
-                    if args.name().as_str() == BLUEZ_SERVICE {
+                if let Ok(args) = signal.args()
+                    && args.name().as_str() == BLUEZ_SERVICE {
                         let has_owner = args.new_owner().as_ref().is_some_and(|s| !s.is_empty());
                         if has_owner {
                             sync_from_bluez(&conn, &obj_manager, &inner, false).await;
@@ -691,7 +687,6 @@ async fn run_watcher(inner: Arc<BluezInner>) {
                             inner.emit_if_changed(false);
                         }
                     }
-                }
             }
             added_evt = added_stream.next() => {
                 let Some(signal) = added_evt else {
@@ -754,8 +749,8 @@ async fn run_watcher(inner: Arc<BluezInner>) {
 }
 
 fn decode_interfaces_added(
-    raw: &HashMap<InterfaceName<'_>, HashMap<&str, Value<'_>>>,
-) -> Result<InterfaceMap, zbus::zvariant::Error> {
+    raw: &HashMap<InterfaceName<'_>, HashMap<&str, Variant<'_>>>,
+) -> Result<InterfaceMap, zbus::Error> {
     let mut out = HashMap::with_capacity(raw.len());
     for (iface, props) in raw {
         let mut owned_props = HashMap::with_capacity(props.len());
@@ -812,10 +807,10 @@ async fn register_agent(conn: &Connection) {
             &(agent_path, AGENT_CAPABILITY),
         )
         .await;
-    if let Err(err) = result {
-        if !is_already_exists_error(&err) {
-            log::warn!("failed to register BlueZ Agent1: {err}");
-        }
+    if let Err(err) = result
+        && !is_already_exists_error(&err)
+    {
+        log::warn!("failed to register BlueZ Agent1: {err}");
     }
 }
 
@@ -824,7 +819,7 @@ async fn set_property(
     path: &str,
     iface: &str,
     property: &str,
-    value: Value<'_>,
+    value: Variant<'_>,
 ) -> Result<(), BackendError> {
     let obj_path = ObjectPath::try_from(path).map_err(|e| BackendError::Dbus(e.to_string()))?;
     conn.call_method(
@@ -892,7 +887,7 @@ impl BluetoothBackend for BluezBackend {
                 &adapter_path,
                 ADAPTER_IFACE,
                 "Powered",
-                Value::from(powered),
+                Variant::from(powered),
             )
             .await
             {
@@ -993,12 +988,12 @@ impl BluetoothBackend for BluezBackend {
                 inner.set_pairing(&path, true);
                 let paired = call_no_args(&conn, &path, DEVICE_IFACE, "Pair").await;
                 inner.set_pairing(&path, false);
-                if let Err(err) = paired {
-                    if !is_already_exists_error(&err) {
-                        return Err(BackendError::Dbus(err.to_string()));
-                    }
+                if let Err(err) = paired
+                    && !is_already_exists_error(&err)
+                {
+                    return Err(BackendError::Dbus(err.to_string()));
                 }
-                set_property(&conn, &path, DEVICE_IFACE, "Trusted", Value::from(true)).await?;
+                set_property(&conn, &path, DEVICE_IFACE, "Trusted", Variant::from(true)).await?;
                 call_no_args(&conn, &path, DEVICE_IFACE, "Connect")
                     .await
                     .map_err(|err| BackendError::Dbus(err.to_string()))?;
@@ -1042,20 +1037,20 @@ mod tests {
         }
     }
 
-    fn prop_str(s: &str) -> OwnedValue {
-        Value::from(s).try_to_owned().expect("owned string value")
+    fn prop_str(s: &str) -> OwnedVariant {
+        Variant::from(s).try_to_owned().expect("owned string value")
     }
 
-    fn prop_bool(b: bool) -> OwnedValue {
-        Value::from(b).try_to_owned().expect("owned bool value")
+    fn prop_bool(b: bool) -> OwnedVariant {
+        Variant::from(b).try_to_owned().expect("owned bool value")
     }
 
-    fn prop_i16(n: i16) -> OwnedValue {
-        Value::from(n).try_to_owned().expect("owned i16 value")
+    fn prop_i16(n: i16) -> OwnedVariant {
+        Variant::from(n).try_to_owned().expect("owned i16 value")
     }
 
-    fn prop_u8(n: u8) -> OwnedValue {
-        Value::from(n).try_to_owned().expect("owned u8 value")
+    fn prop_u8(n: u8) -> OwnedVariant {
+        Variant::from(n).try_to_owned().expect("owned u8 value")
     }
 
     #[test]

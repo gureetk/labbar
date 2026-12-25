@@ -329,13 +329,12 @@ impl ToplevelsState {
     /// Only call this when the compositor has sent all of a focus or workspace change. Halfway, the
     /// new workspace can already be active while the window left behind still counts as focused.
     pub fn file_focused(&mut self, app: &mut AppState) {
-        if let Some((id, workspace)) = app.focused_toplevel() {
-            if self
+        if let Some((id, workspace)) = app.focused_toplevel()
+            && self
                 .tracker
                 .set_workspace(id, workspace, &mut app.toplevels)
-            {
-                app.bar_dirty = true;
-            }
+        {
+            app.bar_dirty = true;
         }
     }
 

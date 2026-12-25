@@ -643,11 +643,12 @@ impl CompositorHandler for WaylandState {
         let scale_120 = (new_factor.max(1) as u32) * 120;
         if surface == self.bar.wl_surface() && self.bar.set_scale_120(scale_120) {
             self.app.bar_dirty = true;
-        } else if let Some(popup) = self.popup.as_mut() {
-            if surface == popup.wl_surface() && popup.scale_120 != scale_120 {
-                popup.scale_120 = scale_120;
-                self.app.popup_dirty = true;
-            }
+        } else if let Some(popup) = self.popup.as_mut()
+            && surface == popup.wl_surface()
+            && popup.scale_120 != scale_120
+        {
+            popup.scale_120 = scale_120;
+            self.app.popup_dirty = true;
         }
     }
 
@@ -669,10 +670,10 @@ impl CompositorHandler for WaylandState {
     ) {
         if surface == self.bar.wl_surface() {
             self.bar.frame_pending = false;
-        } else if let Some(popup) = self.popup.as_mut() {
-            if surface == popup.wl_surface() {
-                popup.frame_pending = false;
-            }
+        } else if let Some(popup) = self.popup.as_mut()
+            && surface == popup.wl_surface()
+        {
+            popup.frame_pending = false;
         }
     }
 
@@ -850,16 +851,16 @@ impl SeatHandler for WaylandState {
         _seat: WlSeat,
         capability: Capability,
     ) {
-        if capability == Capability::Pointer {
-            if let Some(ptr) = self.pointer.take() {
-                ptr.release();
-                self.pointer_inside = false;
-            }
+        if capability == Capability::Pointer
+            && let Some(ptr) = self.pointer.take()
+        {
+            ptr.release();
+            self.pointer_inside = false;
         }
-        if capability == Capability::Keyboard {
-            if let Some(kbd) = self.keyboard.take() {
-                kbd.release();
-            }
+        if capability == Capability::Keyboard
+            && let Some(kbd) = self.keyboard.take()
+        {
+            kbd.release();
         }
     }
 
@@ -915,10 +916,9 @@ impl Dispatch<WlKeyboard, ()> for WaylandState {
             state: WEnum::Value(wl_keyboard::KeyState::Pressed),
             ..
         } = event
+            && state.popup.is_some()
         {
-            if state.popup.is_some() {
-                state.close_popup();
-            }
+            state.close_popup();
         }
     }
 }
@@ -977,11 +977,11 @@ impl Dispatch<WpFractionalScaleV1, SurfaceRole> for WaylandState {
                     }
                 }
                 SurfaceRole::Popup => {
-                    if let Some(popup) = state.popup.as_mut() {
-                        if popup.scale_120 != scale_120 {
-                            popup.scale_120 = scale_120;
-                            state.app.popup_dirty = true;
-                        }
+                    if let Some(popup) = state.popup.as_mut()
+                        && popup.scale_120 != scale_120
+                    {
+                        popup.scale_120 = scale_120;
+                        state.app.popup_dirty = true;
                     }
                 }
             }

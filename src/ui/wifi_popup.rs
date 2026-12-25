@@ -613,10 +613,8 @@ impl PopupView for WifiPopup {
             .set_heights(layout.content_height, layout.viewport.height);
 
         let scrolled = self.scroll.scroll_by(dy);
-        if scrolled {
-            if let Some((px, py)) = self.last_pointer {
-                self.hovered = self.hit_test(&layout, px, py, state);
-            }
+        if scrolled && let Some((px, py)) = self.last_pointer {
+            self.hovered = self.hit_test(&layout, px, py, state);
         }
         PopupOutcome {
             dirty: scrolled,
