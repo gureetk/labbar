@@ -25,7 +25,7 @@ Floating translucent dark pills (`#16161e` @ 92% opacity, `10px` radius) with co
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Left** | **Apps** pill | Launch `scripts.launcher` (`fuzzel`) | — | — | — |
 | **Left** | **Workspaces** (`ext_workspace_v1`) | Switch workspace | — | — | — |
-| **Left** | **Taskbar** (`wlr-foreign-toplevel`) *(collapses when empty; caps before clock with `+N`)* | Focus / minimize toggle | — | Close window | — |
+| **Left** | **Taskbar** (`wlr-foreign-toplevel`) *(grouped by workspace, or only the current one; collapses when empty; caps before clock with `+N`)* | Focus / minimize toggle | — | Close window | — |
 | **Center** | **Clock** (`ddd MMM d  h:mm a`) | Open Calendar popover | Launch `scripts.notifications` | — | — |
 | **Center** | **DND** pill *(visible only when active)* | Toggle Do Not Disturb (`makoctl`) | — | — | — |
 | **Right** | **Wi-Fi** | Open Wi-Fi popover | Toggle Wi-Fi power | — | — |
@@ -43,7 +43,7 @@ All popovers anchor natively to the clicked bar widget, grab focus so clicking o
 - **Wi-Fi (`net.connman.iwd`):** Power toggle pill, scan trigger, 4-tier signal bars, lock & connected indicators, and automatic popup dismissal before spawning `fuzzel --dmenu --password` for unknown secured networks. *(Temporary `NetworkManager` shim available behind `--features fedora-test`.)*
 - **Bluetooth (`org.bluez`):** Power & scan toggles (automatically calls `StopDiscovery` on close to prevent background radio drain), paired devices with live `Battery1` percentages, and one-click pair + connect for discovered devices (with built-in `NoInputNoOutput` `Agent1`, which rejects pairing requests you didn't start).
 - **Audio (`wpctl`):** Smooth throttled coral drag sliders (<= 20 Hz + guaranteed final write on release), mute toggles, and selectable output sinks / input sources.
-- **Control Center (`sysfs` + `org.freedesktop.login1`):** Display & keyboard brightness drag sliders (auto-hidden if hardware lacks a backlight), direct-sysfs battery telemetry card (percentage, status badge, wattage, and ETA), and a 2×4 quick-action grid (**Do Not Disturb**, **Screenshot**, **Display Scale**, **Keybinds**, **Lock**, immediate **Suspend**, and two-step 3-second `"Confirm?"` guards on **Reboot** and **Power Off**).
+- **Control Center (`sysfs` + `org.freedesktop.login1`):** Display & keyboard brightness drag sliders (auto-hidden if hardware lacks a backlight), direct-sysfs battery telemetry card (percentage, status badge, wattage, and ETA), a **Show apps** switch for the taskbar (**All desktops** or **This desktop**), and a 2×4 quick-action grid (**Do Not Disturb**, **Screenshot**, **Display Scale**, **Keybinds**, **Lock**, immediate **Suspend**, and two-step 3-second `"Confirm?"` guards on **Reboot** and **Power Off**).
 - **Calendar (`mako`):** Month view with today highlighted and buttons to browse months, above the recent notifications (newest first, including ones hidden by Do Not Disturb). The list is read from mako each time the popover opens. mako keeps 5 past notifications by default; set `max-history=20` in `~/.config/mako/config` for more.
 
 ---
@@ -90,6 +90,22 @@ To override any color, bar dimension, font family, or script path without recomp
 mkdir -p ~/.config/labbar
 cp config/theme.toml ~/.config/labbar/theme.toml
 ```
+
+### Taskbar Grouping
+
+**Show apps** in the Control Center switches the taskbar between two views:
+
+- **All desktops** (default): every window, grouped by workspace, with the workspace name in front of each group.
+- **This desktop**: only windows on the current workspace.
+
+The choice is saved in `~/.local/state/labbar/settings.toml` (or under `$XDG_STATE_HOME`).
+
+`labwc` does not tell other programs which workspace a window is on, so `labbar` works it out: a window opens on the current workspace, and a focused window is on the current workspace. This goes wrong in a few cases, until the window is focused again:
+
+- **Open before `labbar` started:** the workspace is unknown. These windows sit after the last divider, in both views.
+- **Moved without following it** (`SendToDesktop` with `follow="no"`, also in a window rule): still listed under the old workspace.
+- **Shown on all workspaces** (`ToggleOmnipresent`): listed under the workspace where it last had focus.
+- **Focused when you switch workspace with the launcher open:** listed under the workspace you switched to.
 
 ### External Scripts & `SIGUSR1`
 

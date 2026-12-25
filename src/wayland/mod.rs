@@ -34,6 +34,7 @@ use wayland_client::{
     Connection, Dispatch, QueueHandle, WEnum, event_created_child,
     globals::GlobalList,
     protocol::{
+        wl_callback::{self, WlCallback},
         wl_keyboard::{self, WlKeyboard},
         wl_output::{self, WlOutput},
         wl_pointer::WlPointer,
@@ -77,6 +78,9 @@ pub enum SurfaceRole {
     Popup,
 }
 
+/// Tags the `wl_display.sync` callback behind [`WaylandState::track_focus`].
+struct FocusSettled;
+
 /// Complete Wayland client state dispatched by `wayland_client::EventQueue`.
 pub struct WaylandState {
     registry_state: RegistryState,
@@ -90,6 +94,9 @@ pub struct WaylandState {
     fractional_scale_mgr: Option<WpFractionalScaleManagerV1>,
     workspaces: WorkspacesState,
     toplevels: ToplevelsState,
+    /// Focused window and its workspace when `track_focus` last looked.
+    tracked_focus: Option<(u32, u32)>,
+    focus_sync_pending: bool,
 
     primary_seat: Option<WlSeat>,
     pointer: Option<WlPointer>,
@@ -153,6 +160,8 @@ impl WaylandState {
             fractional_scale_mgr,
             workspaces,
             toplevels,
+            tracked_focus: None,
+            focus_sync_pending: false,
             primary_seat: None,
             pointer: None,
             keyboard: None,
@@ -372,6 +381,28 @@ impl WaylandState {
     /// Requests closing toplevel `id` via `zwlr_foreign_toplevel_manager_v1`.
     pub fn close_toplevel(&self, id: u32) {
         self.toplevels.close_toplevel(id);
+    }
+
+    /// Call once the compositor has announced the windows that were open before `labbar` started.
+    pub fn mark_started(&mut self) {
+        self.toplevels.mark_started();
+    }
+
+    /// Notices when another window or workspace takes the focus, to learn which workspace the
+    /// focused window is on.
+    ///
+    /// The compositor reports windows and workspaces separately, and the two reports can arrive in
+    /// separate reads. The answer to `wl_display.sync` comes after both.
+    fn track_focus(&mut self, conn: &Connection, qh: &QueueHandle<Self>) {
+        let focus = self.app.focused_toplevel();
+        if focus == self.tracked_focus {
+            return;
+        }
+        self.tracked_focus = focus;
+        if focus.is_some() && !self.focus_sync_pending {
+            conn.display().sync(qh, FocusSettled);
+            self.focus_sync_pending = true;
+        }
     }
 
     fn handle_bar_pointer_event(&mut self, event: &PointerEvent) {
@@ -964,10 +995,11 @@ impl Dispatch<ExtWorkspaceManagerV1, ()> for WaylandState {
         _proxy: &ExtWorkspaceManagerV1,
         event: ext_workspace_manager_v1::Event,
         _data: &(),
-        _conn: &Connection,
-        _qh: &QueueHandle<Self>,
+        conn: &Connection,
+        qh: &QueueHandle<Self>,
     ) {
         state.workspaces.handle_manager_event(event, &mut state.app);
+        state.track_focus(conn, qh);
     }
 
     event_created_child!(WaylandState, ExtWorkspaceManagerV1, [
@@ -1025,12 +1057,33 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, ()> for WaylandState {
         proxy: &ZwlrForeignToplevelHandleV1,
         event: zwlr_foreign_toplevel_handle_v1::Event,
         _data: &(),
-        _conn: &Connection,
-        _qh: &QueueHandle<Self>,
+        conn: &Connection,
+        qh: &QueueHandle<Self>,
     ) {
         state
             .toplevels
             .handle_toplevel_event(proxy, event, &mut state.app);
+        state.track_focus(conn, qh);
+    }
+}
+
+impl Dispatch<WlCallback, FocusSettled> for WaylandState {
+    fn event(
+        state: &mut Self,
+        _proxy: &WlCallback,
+        event: wl_callback::Event,
+        _data: &FocusSettled,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let wl_callback::Event::Done { .. } = event {
+            state.focus_sync_pending = false;
+            // An open popover holds the keyboard. labwc then keeps the last window marked as
+            // focused, even after a switch to another workspace.
+            if state.popup.is_none() {
+                state.toplevels.file_focused(&mut state.app);
+            }
+        }
     }
 }
 

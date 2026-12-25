@@ -5,6 +5,7 @@ use chrono::{DateTime, Local, NaiveDate, Timelike};
 use crate::backends::{
     AudioState, BatteryState, BluetoothState, BrightnessState, Notification, WifiState,
 };
+use crate::settings::{Settings, TaskbarView};
 use crate::theme::Theme;
 
 /// Logical pixel rectangle used for layout, hit-testing, and `xdg_positioner` anchors.
@@ -60,6 +61,9 @@ pub struct ToplevelInfo {
     pub title: String,
     pub activated: bool,
     pub minimized: bool,
+    /// Workspace the window was last known to be on. The compositor does not say, so this is
+    /// `None` for windows that were already open and have not been focused since.
+    pub workspace: Option<u32>,
 }
 
 /// Which integrated popover is currently open (at most one at a time).
@@ -109,6 +113,7 @@ pub enum UiAction {
     ActivateWorkspace(u32),
     ToggleToplevel(u32),
     CloseToplevel(u32),
+    SetTaskbarView(TaskbarView),
     TogglePopup {
         kind: PopupKind,
         anchor_rect: Rect,
@@ -173,6 +178,7 @@ pub enum UiAction {
 #[derive(Debug, Clone)]
 pub struct AppState {
     pub theme: Theme,
+    pub settings: Settings,
     pub clock_text: String,
     pub today: NaiveDate,
     pub dnd_active: bool,
@@ -198,6 +204,7 @@ impl AppState {
     pub fn new(theme: Theme, now: DateTime<Local>) -> Self {
         Self {
             theme,
+            settings: Settings::default(),
             clock_text: format_clock(&now),
             today: now.date_naive(),
             dnd_active: false,
@@ -234,6 +241,19 @@ impl AppState {
         } else {
             false
         }
+    }
+
+    /// The active workspace, or `None` if there is none or more than one (one per display).
+    pub fn current_workspace(&self) -> Option<u32> {
+        let mut active = self.workspaces.iter().filter(|ws| ws.active);
+        let current = active.next()?;
+        active.next().is_none().then_some(current.id)
+    }
+
+    /// The focused window and the workspace it is focused on, if both are known.
+    pub fn focused_toplevel(&self) -> Option<(u32, u32)> {
+        let focused = self.toplevels.iter().find(|tl| tl.activated)?;
+        Some((focused.id, self.current_workspace()?))
     }
 
     /// Marks the active popover dirty only when a popover is actually open.
@@ -302,6 +322,38 @@ mod tests {
         state.update_clock(after);
         assert!(state.popup_dirty);
         assert_eq!(state.today, NaiveDate::from_ymd_opt(2027, 1, 1).unwrap());
+    }
+
+    #[test]
+    fn focused_toplevel_needs_one_current_workspace() {
+        let mut state = AppState::new(Theme::default(), Local::now());
+        state.workspaces = [1, 2]
+            .map(|id| WorkspaceInfo {
+                id,
+                name: id.to_string(),
+                active: id == 2,
+                urgent: false,
+                hidden: false,
+                coordinates: Vec::new(),
+            })
+            .into();
+        state.toplevels = vec![ToplevelInfo {
+            id: 7,
+            app_id: "foot".into(),
+            title: String::new(),
+            activated: true,
+            minimized: false,
+            workspace: None,
+        }];
+        assert_eq!(state.focused_toplevel(), Some((7, 2)));
+
+        // With one active workspace per display, the window could be on either.
+        state.workspaces[0].active = true;
+        assert_eq!(state.focused_toplevel(), None);
+
+        state.workspaces[0].active = false;
+        state.toplevels[0].activated = false;
+        assert_eq!(state.focused_toplevel(), None);
     }
 
     #[test]

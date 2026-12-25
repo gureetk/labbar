@@ -4,6 +4,7 @@ use tiny_skia::PixmapMut;
 use crate::backends::{BatteryState, BatteryStatus};
 use crate::render::text::TextRenderer;
 use crate::render::{fill_rounded_rect, stroke_rounded_rect};
+use crate::settings::TaskbarView;
 use crate::state::{AppState, ConfirmAction, Rect, UiAction};
 use crate::theme::{ColorPalette, FontConfig, RgbaColor};
 use crate::ui::widgets::{self, MAX_POPUP_HEIGHT, POPUP_PADDING, SLIDER_HEIGHT, TILE_RADIUS};
@@ -27,6 +28,15 @@ const DIVIDER_PAD_BOTTOM: f32 = 10.0;
 const BATTERY_CARD_HEIGHT: f32 = 62.0;
 const BATTERY_CARD_PAD_X: f32 = 12.0;
 const SECTION_GAP: f32 = 10.0;
+
+// Taskbar view switch: a label and two segments.
+const TASKBAR_ROW_HEIGHT: f32 = 30.0;
+const TASKBAR_LABEL_WIDTH: f32 = 76.0;
+const TASKBAR_SEGMENT_INSET: f32 = 3.0;
+const TASKBAR_VIEWS: [(TaskbarView, &str); 2] = [
+    (TaskbarView::AllWorkspaces, "All desktops"),
+    (TaskbarView::CurrentWorkspace, "This desktop"),
+];
 
 // Quick action grid (2 columns × 4 rows).
 const GRID_COLS: usize = 2;
@@ -86,6 +96,7 @@ impl QuickAction {
 enum HitTarget {
     DisplaySlider,
     KbdSlider,
+    TaskbarView(TaskbarView),
     Tile(QuickAction),
 }
 
@@ -97,6 +108,13 @@ struct SliderRowLayout {
     readout_rect: Rect,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct TaskbarRowLayout {
+    label_rect: Rect,
+    track_rect: Rect,
+    segments: [(Rect, TaskbarView); TASKBAR_VIEWS.len()],
+}
+
 #[derive(Debug, Clone)]
 struct ControlLayout {
     width: u32,
@@ -105,6 +123,7 @@ struct ControlLayout {
     kbd_slider: Option<SliderRowLayout>,
     divider_y: Option<f32>,
     battery_card: Option<Rect>,
+    taskbar_row: Option<TaskbarRowLayout>,
     tiles: [(Rect, QuickAction); GRID_COLS * GRID_ROWS],
 }
 
@@ -118,6 +137,13 @@ impl ControlLayout {
         if let Some(row) = self.kbd_slider {
             if row.hit_rect.contains(x, y) {
                 return Some(HitTarget::KbdSlider);
+            }
+        }
+        if let Some(row) = self.taskbar_row {
+            for (rect, view) in row.segments {
+                if rect.contains(x, y) {
+                    return Some(HitTarget::TaskbarView(view));
+                }
             }
         }
         for (rect, action) in self.tiles {
@@ -211,6 +237,13 @@ impl ControlCenterPopup {
             rect
         });
 
+        // Without workspaces, both views would show the same windows.
+        let taskbar_row = (!state.workspaces.is_empty()).then(|| {
+            let row = build_taskbar_row(x, y);
+            y += TASKBAR_ROW_HEIGHT + SECTION_GAP;
+            row
+        });
+
         let tile_w =
             (INNER_WIDTH - GRID_GAP * (GRID_COLS.saturating_sub(1) as f32)) / (GRID_COLS as f32);
         let tiles = std::array::from_fn(|idx| {
@@ -237,6 +270,7 @@ impl ControlCenterPopup {
             kbd_slider,
             divider_y,
             battery_card,
+            taskbar_row,
             tiles,
         }
     }
@@ -317,6 +351,22 @@ impl PopupView for ControlCenterPopup {
 
         if let (Some(card_rect), Some(battery)) = (layout.battery_card, state.battery.as_ref()) {
             draw_battery_card(pixmap, text, card_rect, battery, colors, font, scale);
+        }
+
+        if let Some(row) = layout.taskbar_row {
+            let hovered = match self.hovered {
+                Some(HitTarget::TaskbarView(view)) => Some(view),
+                _ => None,
+            };
+            draw_taskbar_row(
+                pixmap,
+                text,
+                row,
+                state.settings.taskbar_view,
+                hovered,
+                theme,
+                scale,
+            );
         }
 
         for (tile_rect, action) in layout.tiles {
@@ -416,6 +466,12 @@ impl PopupView for ControlCenterPopup {
                         final_write: false,
                     });
                 }
+            }
+            HitTarget::TaskbarView(view) => {
+                if state.armed_confirm.is_some() {
+                    actions.push(UiAction::DisarmConfirm);
+                }
+                actions.push(UiAction::SetTaskbarView(view));
             }
             HitTarget::Tile(QuickAction::Reboot) => {
                 if state.armed_confirm == Some(ConfirmAction::Reboot) {
@@ -522,6 +578,27 @@ fn build_slider_row(x: f32, y: f32) -> SliderRowLayout {
     }
 }
 
+fn build_taskbar_row(x: f32, y: f32) -> TaskbarRowLayout {
+    let track_rect = Rect::new(
+        x + TASKBAR_LABEL_WIDTH,
+        y,
+        INNER_WIDTH - TASKBAR_LABEL_WIDTH,
+        TASKBAR_ROW_HEIGHT,
+    );
+    let segment_w = track_rect.width / (TASKBAR_VIEWS.len() as f32);
+    TaskbarRowLayout {
+        label_rect: Rect::new(x, y, TASKBAR_LABEL_WIDTH, TASKBAR_ROW_HEIGHT),
+        track_rect,
+        segments: std::array::from_fn(|idx| {
+            let segment_x = track_rect.x + (idx as f32) * segment_w;
+            (
+                Rect::new(segment_x, y, segment_w, TASKBAR_ROW_HEIGHT),
+                TASKBAR_VIEWS[idx].0,
+            )
+        }),
+    }
+}
+
 fn slider_changed_meaningfully(prev: f32, next: f32) -> bool {
     (next - prev).abs() >= DRAG_EPSILON || ((next == 0.0 || next == 1.0) && next != prev)
 }
@@ -623,6 +700,72 @@ fn draw_slider_row(
         colors.muted_color(),
         scale,
     );
+}
+
+fn draw_taskbar_row(
+    pixmap: &mut PixmapMut<'_>,
+    text: &mut TextRenderer,
+    row: TaskbarRowLayout,
+    selected: TaskbarView,
+    hovered: Option<TaskbarView>,
+    theme: &crate::theme::Theme,
+    scale: f32,
+) {
+    let colors = &theme.colors;
+    let font = &theme.font;
+    let font_size = (font.size - 1.5).max(10.0);
+
+    let (_, label_h) = text.measure_line("Show apps", &font.family, font_size, false, scale);
+    text.draw_text(
+        pixmap,
+        "Show apps",
+        row.label_rect.x + 2.0,
+        row.label_rect.y + (row.label_rect.height - label_h) * 0.5,
+        Some(row.label_rect.width),
+        &font.family,
+        font_size,
+        false,
+        colors.fg_color(),
+        scale,
+    );
+
+    fill_rounded_rect(
+        pixmap,
+        row.track_rect,
+        TILE_RADIUS,
+        colors.hover_color(),
+        scale,
+    );
+    for ((rect, view), (_, label)) in row.segments.into_iter().zip(TASKBAR_VIEWS) {
+        let is_selected = view == selected;
+        if is_selected {
+            let pill = Rect::new(
+                rect.x + TASKBAR_SEGMENT_INSET,
+                rect.y + TASKBAR_SEGMENT_INSET,
+                rect.width - TASKBAR_SEGMENT_INSET * 2.0,
+                rect.height - TASKBAR_SEGMENT_INSET * 2.0,
+            );
+            let radius = TILE_RADIUS - TASKBAR_SEGMENT_INSET;
+            fill_rounded_rect(pixmap, pill, radius, colors.accent_color(), scale);
+        }
+        let color = if is_selected {
+            colors.bg_color()
+        } else if hovered == Some(view) {
+            colors.fg_color()
+        } else {
+            colors.muted_color()
+        };
+        text.draw_text_centered(
+            pixmap,
+            label,
+            rect,
+            &font.family,
+            font_size,
+            is_selected,
+            color,
+            scale,
+        );
+    }
 }
 
 fn draw_battery_card(
@@ -934,6 +1077,7 @@ mod tests {
 
     use super::*;
     use crate::backends::BrightnessState;
+    use crate::state::WorkspaceInfo;
     use crate::theme::Theme;
 
     fn sample_state() -> AppState {
@@ -956,6 +1100,14 @@ mod tests {
             watts: Some(6.4),
             time_remaining_mins: Some(522),
         });
+        state.workspaces = vec![WorkspaceInfo {
+            id: 1,
+            name: "1".into(),
+            active: true,
+            urgent: false,
+            hidden: false,
+            coordinates: Vec::new(),
+        }];
         state
     }
 
@@ -1183,6 +1335,9 @@ mod tests {
         }
 
         major_rects.push(layout.battery_card.unwrap());
+        let taskbar_row = layout.taskbar_row.unwrap();
+        major_rects.push(taskbar_row.label_rect);
+        major_rects.extend(taskbar_row.segments.map(|(rect, _)| rect));
         for (rect, _) in layout.tiles {
             major_rects.push(rect);
         }
@@ -1202,6 +1357,30 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn taskbar_switch_picks_a_view_and_needs_workspaces() {
+        let mut state = sample_state();
+        let mut popup = ControlCenterPopup::new();
+        let row = ControlCenterPopup::compute_layout(&state)
+            .taskbar_row
+            .unwrap();
+        for (rect, view) in row.segments {
+            let (x, y) = center_of(rect);
+            let press = popup.on_pointer_down(x, y, BTN_LEFT, &state);
+            assert_eq!(press.actions, vec![UiAction::SetTaskbarView(view)]);
+        }
+        assert_ne!(row.segments[0].1, row.segments[1].1);
+
+        let (_, full_h) = popup.desired_size(&state);
+        state.workspaces.clear();
+        assert!(
+            ControlCenterPopup::compute_layout(&state)
+                .taskbar_row
+                .is_none()
+        );
+        assert!(popup.desired_size(&state).1 < full_h);
     }
 
     #[test]
