@@ -124,6 +124,10 @@ impl Controller {
             BackendEvent::NotificationsUpdated(items) => {
                 self.store(Calendar, |app| &mut app.notifications, items);
             }
+            BackendEvent::Copied { copy, formats } => {
+                let WaylandState { clipboard, app, .. } = &mut self.wayland;
+                clipboard.on_copied(copy, formats, app, &self.qh);
+            }
             BackendEvent::Failed(failure) => self.show_failure(failure),
             BackendEvent::PasswordNeeded { ssid, reply } => self.ask_password(ssid, reply),
         }
@@ -190,6 +194,20 @@ impl Controller {
                     app.bar_dirty = true;
                     app.mark_popup_dirty_if_open(PopupKind::ControlCenter);
                 }
+            }
+
+            UiAction::ClipboardUse(id) => {
+                let WaylandState { clipboard, app, .. } = &mut self.wayland;
+                clipboard.use_item(id, app, &self.qh);
+                self.close_popup();
+            }
+            UiAction::ClipboardRemove(id) => {
+                let WaylandState { clipboard, app, .. } = &mut self.wayland;
+                clipboard.remove_item(id, app);
+            }
+            UiAction::ClipboardClear => {
+                let WaylandState { clipboard, app, .. } = &mut self.wayland;
+                clipboard.clear(app);
             }
 
             UiAction::WifiSetPowered(powered) => {

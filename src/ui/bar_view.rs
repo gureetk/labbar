@@ -28,6 +28,7 @@ const CLUSTER_ICON_TEXT_GAP: f32 = 4.0;
 const ICON_APPS_GRID: &str = "\u{f009}"; // fa-table-cells-large
 const ICON_WINDOW_FALLBACK: &str = "\u{f2d0}"; // fa-window-maximize
 const ICON_BELL_SLASH: &str = "\u{f1f6}"; // fa-bell-slash
+const ICON_CLIPBOARD: &str = "\u{f328}"; // fa-clipboard
 const ICON_WIFI: &str = "\u{f1eb}"; // fa-wifi
 const ICON_BLUETOOTH: &str = "\u{f294}"; // fa-bluetooth-b (FA6 Brands)
 const ICON_VOLUME_MUTE: &str = "\u{f6a9}"; // fa-volume-xmark
@@ -200,7 +201,7 @@ pub struct StatusItem {
 }
 
 /// What the status cluster shows. The bar only needs redrawing when this changes.
-pub fn status_items(state: &AppState) -> [StatusItem; 4] {
+pub fn status_items(state: &AppState) -> Vec<StatusItem> {
     let colors = &state.theme.colors;
     let on_off_color = |on: bool| {
         if on { colors.fg } else { colors.muted }
@@ -220,7 +221,15 @@ pub fn status_items(state: &AppState) -> [StatusItem; 4] {
         color,
         label: None,
     };
-    [
+    let clipboard = state.clipboard.as_ref().map(|clipboard| {
+        let has_items = !clipboard.items().is_empty();
+        icon(
+            BarHitTarget::Clipboard,
+            ICON_CLIPBOARD,
+            on_off_color(has_items),
+        )
+    });
+    let others = [
         icon(BarHitTarget::Wifi, ICON_WIFI, on_off_color(wifi_on)),
         StatusItem {
             brand: true,
@@ -235,7 +244,8 @@ pub fn status_items(state: &AppState) -> [StatusItem; 4] {
             label: battery_label,
             ..icon(BarHitTarget::Battery, battery_glyph, battery_color)
         },
-    ]
+    ];
+    clipboard.into_iter().chain(others).collect()
 }
 
 /// Renders the floating translucent dark pill top bar and returns updated hit regions.
@@ -687,7 +697,7 @@ impl<'a> BarPainter<'a, '_> {
         let pad_x = bar.cluster_item_padding_x as f32;
         let label_style = self.label_style(false);
 
-        let items = status_items(self.state).map(|item| {
+        let items = status_items(self.state).into_iter().map(|item| {
             let icon_style = Style {
                 family: if item.brand {
                     &self.state.theme.font.brand_icon_family
@@ -703,6 +713,7 @@ impl<'a> BarPainter<'a, '_> {
                 .map(|label| self.text_width(label, label_style));
             (item, icon_style, icon_width, label_width)
         });
+        let items: Vec<_> = items.collect();
         let item_width = |icon_width: f32, label_width: Option<f32>| {
             pad_x * 2.0 + icon_width + label_width.map_or(0.0, |w| CLUSTER_ICON_TEXT_GAP + w)
         };
@@ -759,6 +770,7 @@ mod tests {
     use tiny_skia::Pixmap;
 
     use super::*;
+    use crate::clipboard::{Clipboard, Format};
     use crate::state::{ToplevelInfo, WorkspaceInfo};
     use crate::theme::Theme;
 
@@ -846,6 +858,26 @@ mod tests {
         // Control Center sliders pill sits 8px from right edge
         let cc = find_region(&layout, &BarHitTarget::ControlCenter);
         assert!(((cc.x + cc.width) - (1280.0 - 8.0)).abs() <= 1.0);
+    }
+
+    #[test]
+    fn clipboard_button_needs_compositor_support_and_dims_while_empty() {
+        let mut state = AppState::new(Theme::default(), Local::now());
+        let button = |state: &AppState| {
+            let first = status_items(state).swap_remove(0);
+            (first.target == BarHitTarget::Clipboard).then_some(first.color)
+        };
+        assert_eq!(button(&state), None);
+
+        state.clipboard = Some(Clipboard::default());
+        assert_eq!(button(&state), Some(state.theme.colors.muted));
+
+        let text = Format {
+            mime: "text/plain".into(),
+            data: b"hello".into(),
+        };
+        state.clipboard.as_mut().unwrap().add(vec![text]);
+        assert_eq!(button(&state), Some(state.theme.colors.fg));
     }
 
     #[test]

@@ -1,4 +1,5 @@
 pub mod bar;
+pub mod clipboard;
 pub mod popup;
 pub mod toplevels;
 pub mod workspaces;
@@ -61,11 +62,15 @@ use wayland_protocols_wlr::foreign_toplevel::v1::client::{
     zwlr_foreign_toplevel_manager_v1::{self, ZwlrForeignToplevelManagerV1},
 };
 
+use tokio::sync::mpsc;
+
+use crate::backends::BackendEvent;
 use crate::render::text::TextRenderer;
 use crate::state::{AppState, BarHitTarget, PopupKind, Rect, UiAction};
 use crate::ui::{PopupOutcome, bar_view};
 use crate::wayland::{
-    bar::BarSurface, popup::ActivePopup, toplevels::ToplevelsState, workspaces::WorkspacesState,
+    bar::BarSurface, clipboard::ClipboardState, popup::ActivePopup, toplevels::ToplevelsState,
+    workspaces::WorkspacesState,
 };
 
 /// Linux evdev keycode for Escape (`KEY_ESC`).
@@ -94,6 +99,7 @@ pub struct WaylandState {
     fractional_scale_mgr: Option<WpFractionalScaleManagerV1>,
     workspaces: WorkspacesState,
     toplevels: ToplevelsState,
+    pub clipboard: ClipboardState,
     /// Focused window and its workspace when `track_focus` last looked.
     tracked_focus: Option<(u32, u32)>,
     focus_sync_pending: bool,
@@ -120,7 +126,8 @@ impl WaylandState {
     pub fn new(
         globals: &GlobalList,
         qh: &QueueHandle<Self>,
-        app: AppState,
+        mut app: AppState,
+        events: mpsc::UnboundedSender<BackendEvent>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let registry_state = RegistryState::new(globals);
         let output_state = OutputState::new(globals, qh);
@@ -135,6 +142,7 @@ impl WaylandState {
             globals.bind(qh, 1..=1, ()).ok();
         let workspaces = WorkspacesState::bind(globals, qh);
         let toplevels = ToplevelsState::bind(globals, qh);
+        let clipboard = ClipboardState::bind(globals, qh, events, &mut app);
 
         // Single bar on the compositor's default output (`output = None`).
         let bar = Self::create_bar(
@@ -148,7 +156,7 @@ impl WaylandState {
             qh,
         )?;
 
-        Ok(Self {
+        let mut state = Self {
             registry_state,
             output_state,
             seat_state,
@@ -160,6 +168,7 @@ impl WaylandState {
             fractional_scale_mgr,
             workspaces,
             toplevels,
+            clipboard,
             tracked_focus: None,
             focus_sync_pending: false,
             primary_seat: None,
@@ -174,7 +183,12 @@ impl WaylandState {
             app,
             text: TextRenderer::new(),
             pending_actions: Vec::new(),
-        })
+        };
+        // `new_seat` is only called for seats that show up later.
+        if let Some(seat) = state.seat_state.seats().next() {
+            state.adopt_seat(&seat, qh);
+        }
+        Ok(state)
     }
 
     /// Creates the bar's layer surface on `output`, or where the compositor prefers.
@@ -364,6 +378,14 @@ impl WaylandState {
         self.app.popup_dirty = false;
     }
 
+    /// Uses `seat` from now on if there is no other one.
+    fn adopt_seat(&mut self, seat: &WlSeat, qh: &QueueHandle<Self>) {
+        if self.primary_seat.is_none() {
+            self.primary_seat = Some(seat.clone());
+            self.clipboard.follow_seat(seat, qh);
+        }
+    }
+
     /// Returns the primary bound `wl_seat`, if available.
     pub fn primary_seat(&self) -> Option<&WlSeat> {
         self.primary_seat.as_ref()
@@ -480,6 +502,13 @@ impl WaylandState {
             }
             (BarHitTarget::Dnd, BTN_LEFT) => {
                 self.pending_actions.push(UiAction::ToggleDnd);
+            }
+            (BarHitTarget::Clipboard, BTN_LEFT) => {
+                self.pending_actions.push(UiAction::TogglePopup {
+                    kind: PopupKind::Clipboard,
+                    anchor_rect: rect,
+                    serial,
+                });
             }
             (BarHitTarget::Wifi, BTN_LEFT) => {
                 self.pending_actions.push(UiAction::TogglePopup {
@@ -821,10 +850,8 @@ impl SeatHandler for WaylandState {
         &mut self.seat_state
     }
 
-    fn new_seat(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, seat: WlSeat) {
-        if self.primary_seat.is_none() {
-            self.primary_seat = Some(seat);
-        }
+    fn new_seat(&mut self, _conn: &Connection, qh: &QueueHandle<Self>, seat: WlSeat) {
+        self.adopt_seat(&seat, qh);
     }
 
     fn new_capability(
@@ -834,9 +861,7 @@ impl SeatHandler for WaylandState {
         seat: WlSeat,
         capability: Capability,
     ) {
-        if self.primary_seat.is_none() {
-            self.primary_seat = Some(seat.clone());
-        }
+        self.adopt_seat(&seat, qh);
         if capability == Capability::Pointer && self.pointer.is_none() {
             match self.seat_state.get_pointer(qh, &seat) {
                 Ok(ptr) => self.pointer = Some(ptr),
@@ -872,6 +897,7 @@ impl SeatHandler for WaylandState {
     fn remove_seat(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, seat: WlSeat) {
         if self.primary_seat.as_ref() == Some(&seat) {
             self.primary_seat = None;
+            self.clipboard.unfollow_seat();
         }
     }
 }
