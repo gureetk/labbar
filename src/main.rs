@@ -8,6 +8,7 @@ use labbar::backends::{
     AudioBackend, BackendEvent, Backends, BrightnessState, PowerBackend, notifications, sysfs,
 };
 use labbar::scripts;
+use labbar::settings::Settings;
 use labbar::state::{AppState, PopupKind, UiAction, duration_until_next_minute};
 use labbar::theme::Theme;
 use labbar::wayland::WaylandState;
@@ -156,6 +157,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let theme = Theme::load();
     let now = Local::now();
     let mut app = AppState::new(theme, now);
+    app.settings = Settings::load();
     app.battery = sysfs::read_battery();
     app.display_brightness = sysfs::read_display_brightness();
     app.kbd_brightness = sysfs::read_kbd_brightness();
@@ -166,6 +168,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut wayland = WaylandState::new(&globals, &qh, app)?;
     event_queue.roundtrip(&mut wayland)?;
+    wayland.mark_started();
 
     // SAFETY: `WaylandFd` owns a cloned `wayland_client::Connection` keeping the socket fd open
     // and stable for the entire lifetime of `async_fd`.
@@ -479,6 +482,16 @@ fn process_ui_actions(
             }
             UiAction::CloseToplevel(id) => {
                 wayland.close_toplevel(id);
+            }
+            UiAction::SetTaskbarView(view) => {
+                if wayland.app.settings.taskbar_view != view {
+                    wayland.app.settings.taskbar_view = view;
+                    wayland.app.settings.save();
+                    wayland.app.bar_dirty = true;
+                    wayland
+                        .app
+                        .mark_popup_dirty_if_open(PopupKind::ControlCenter);
+                }
             }
             UiAction::RefreshExternalState => {
                 spawn_audio_refresh(&backends.audio);

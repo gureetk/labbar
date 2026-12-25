@@ -55,6 +55,7 @@ struct StagedToplevel {
     title: String,
     activated: bool,
     minimized: bool,
+    workspace: Option<u32>,
     done_once: bool,
 }
 
@@ -62,10 +63,17 @@ struct StagedToplevel {
 ///
 /// Updates are staged per handle and only published into `AppState.toplevels` on `Done` or `Closed`
 /// (and only once a handle has received its initial `Done`).
+///
+/// No protocol says which workspace a window is on, so the tracker works it out. Compositors open
+/// windows on the current workspace and only focus windows there, switching workspace first if
+/// needed. A window that moves to another workspace unfocused is therefore filed under its old one
+/// until it is focused again.
 #[derive(Debug, Clone)]
 pub struct ToplevelTracker<K = ObjectId> {
     next_id: u32,
     entries: Vec<(K, StagedToplevel)>,
+    /// Whether windows that show up from now on were just opened.
+    started: bool,
 }
 
 impl<K: PartialEq> Default for ToplevelTracker<K> {
@@ -79,7 +87,13 @@ impl<K: PartialEq> ToplevelTracker<K> {
         Self {
             next_id: 1,
             entries: Vec::new(),
+            started: false,
         }
+    }
+
+    /// Call once the windows that were already open have been announced.
+    pub fn mark_started(&mut self) {
+        self.started = true;
     }
 
     /// Registers a new toplevel handle key and returns its stable client-side `id`.
@@ -97,6 +111,7 @@ impl<K: PartialEq> ToplevelTracker<K> {
                 title: String::new(),
                 activated: false,
                 minimized: false,
+                workspace: None,
                 done_once: false,
             },
         ));
@@ -123,11 +138,35 @@ impl<K: PartialEq> ToplevelTracker<K> {
     }
 
     /// Marks `key` initialized and publishes the snapshot into `target` if it changed.
-    pub fn mark_done(&mut self, key: &K, target: &mut Vec<ToplevelInfo>) -> bool {
+    ///
+    /// A window that was just opened is filed under `current_workspace`.
+    pub fn mark_done(
+        &mut self,
+        key: &K,
+        current_workspace: Option<u32>,
+        target: &mut Vec<ToplevelInfo>,
+    ) -> bool {
+        let started = self.started;
         let Some(entry) = self.find_mut(key) else {
             return false;
         };
+        if started && !entry.done_once {
+            entry.workspace = current_workspace;
+        }
         entry.done_once = true;
+        self.publish_if_changed(target)
+    }
+
+    /// Files window `id` under `workspace` and publishes the snapshot if it changed.
+    pub fn set_workspace(
+        &mut self,
+        id: u32,
+        workspace: u32,
+        target: &mut Vec<ToplevelInfo>,
+    ) -> bool {
+        if let Some((_, entry)) = self.entries.iter_mut().find(|(_, entry)| entry.id == id) {
+            entry.workspace = Some(workspace);
+        }
         self.publish_if_changed(target)
     }
 
@@ -170,6 +209,7 @@ impl<K: PartialEq> ToplevelTracker<K> {
                 title: entry.title.clone(),
                 activated: entry.activated,
                 minimized: entry.minimized,
+                workspace: entry.workspace,
             })
             .collect()
     }
@@ -257,7 +297,8 @@ impl ToplevelsState {
                 self.tracker.set_state(&key, activated, minimized);
             }
             zwlr_foreign_toplevel_handle_v1::Event::Done => {
-                if self.tracker.mark_done(&key, &mut app.toplevels) {
+                let current = app.current_workspace();
+                if self.tracker.mark_done(&key, current, &mut app.toplevels) {
                     app.bar_dirty = true;
                 }
             }
@@ -275,6 +316,26 @@ impl ToplevelsState {
             | zwlr_foreign_toplevel_handle_v1::Event::OutputLeave { .. }
             | zwlr_foreign_toplevel_handle_v1::Event::Parent { .. } => {}
             _ => {}
+        }
+    }
+
+    /// Windows announced from now on were just opened, not already there.
+    pub fn mark_started(&mut self) {
+        self.tracker.mark_started();
+    }
+
+    /// Files the focused window under the current workspace.
+    ///
+    /// Only call this when the compositor has sent all of a focus or workspace change. Halfway, the
+    /// new workspace can already be active while the window left behind still counts as focused.
+    pub fn file_focused(&mut self, app: &mut AppState) {
+        if let Some((id, workspace)) = app.focused_toplevel() {
+            if self
+                .tracker
+                .set_workspace(id, workspace, &mut app.toplevels)
+            {
+                app.bar_dirty = true;
+            }
         }
     }
 
@@ -361,7 +422,7 @@ mod tests {
         tracker.set_state(&100, true, false);
         assert!(published.is_empty());
 
-        assert!(tracker.mark_done(&100, &mut published));
+        assert!(tracker.mark_done(&100, None, &mut published));
         assert_eq!(
             published,
             vec![ToplevelInfo {
@@ -370,20 +431,21 @@ mod tests {
                 title: "terminal".into(),
                 activated: true,
                 minimized: false,
+                workspace: None,
             }]
         );
 
         // Redundant done does not report a change.
-        assert!(!tracker.mark_done(&100, &mut published));
+        assert!(!tracker.mark_done(&100, None, &mut published));
 
         // Second handle is hidden until its own Done arrives, even when handle 100 receives Done.
         let id2 = tracker.add_handle(200);
         tracker.set_app_id(&200, "firefox".into());
         tracker.set_title(&200, "Browser".into());
-        assert!(!tracker.mark_done(&100, &mut published));
+        assert!(!tracker.mark_done(&100, None, &mut published));
         assert_eq!(published.len(), 1);
 
-        assert!(tracker.mark_done(&200, &mut published));
+        assert!(tracker.mark_done(&200, None, &mut published));
         assert_eq!(
             published.iter().map(|t| t.id).collect::<Vec<_>>(),
             vec![id1, id2]
@@ -392,7 +454,7 @@ mod tests {
         // Staged title edit does not mutate published snapshot before Done.
         tracker.set_title(&100, "vim".into());
         assert_eq!(published[0].title, "terminal");
-        assert!(tracker.mark_done(&100, &mut published));
+        assert!(tracker.mark_done(&100, None, &mut published));
         assert_eq!(published[0].title, "vim");
 
         // Closing handle 100 removes it and reports change.
@@ -411,5 +473,36 @@ mod tests {
             (Some(id3), false)
         );
         assert_eq!(published.len(), 1);
+    }
+
+    #[test]
+    fn windows_are_filed_under_the_workspace_they_open_or_get_focused_on() {
+        let mut tracker = ToplevelTracker::new();
+        let mut published = Vec::new();
+        let workspace_of = |published: &[ToplevelInfo], id| {
+            let window = published.iter().find(|tl| tl.id == id).expect("window");
+            window.workspace
+        };
+
+        // Already open when labbar starts: could be anywhere.
+        let old = tracker.add_handle(100);
+        tracker.mark_done(&100, Some(1), &mut published);
+        assert_eq!(workspace_of(&published, old), None);
+
+        // Opened later: on the current workspace.
+        tracker.mark_started();
+        let new = tracker.add_handle(200);
+        tracker.mark_done(&200, Some(1), &mut published);
+        assert_eq!(workspace_of(&published, new), Some(1));
+
+        // Later updates, such as a new title, do not move a window.
+        tracker.set_title(&200, "renamed".into());
+        assert!(tracker.mark_done(&200, Some(2), &mut published));
+        assert_eq!(workspace_of(&published, new), Some(1));
+        assert!(!tracker.mark_done(&100, Some(2), &mut published));
+
+        assert!(tracker.set_workspace(old, 3, &mut published));
+        assert_eq!(workspace_of(&published, old), Some(3));
+        assert!(!tracker.set_workspace(old, 3, &mut published));
     }
 }

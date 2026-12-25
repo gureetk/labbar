@@ -2,13 +2,19 @@ use tiny_skia::{BlendMode, FilterQuality, PixmapMut, PixmapPaint, Transform};
 
 use crate::backends::{BatteryState, BatteryStatus};
 use crate::render::{fill_rounded_rect, icons::IconCache, text::TextRenderer};
-use crate::state::{AppState, BarHitTarget, Rect, ToplevelInfo};
+use crate::settings::TaskbarView;
+use crate::state::{AppState, BarHitTarget, Rect, ToplevelInfo, WorkspaceInfo};
 use crate::theme::{ColorPalette, RgbaColor};
 
 /// Logical square icon size for taskbar entries (`18×18` logical px per SPEC.md).
 const TASKBAR_ICON_PX: u32 = 18;
 const TASKBAR_ITEM_WIDTH: f32 = 28.0;
 const TASKBAR_ITEM_GAP: f32 = 2.0;
+/// Space between two taskbar groups, with a divider line in the middle.
+const TASKBAR_GROUP_GAP: f32 = 11.0;
+const TASKBAR_DIVIDER_HEIGHT: f32 = 14.0;
+/// Padding on each side of the workspace name in front of a taskbar group.
+const TASKBAR_LABEL_PAD_X: f32 = 5.0;
 const WORKSPACE_MIN_WIDTH: f32 = 24.0;
 const WORKSPACE_ITEM_GAP: f32 = 2.0;
 const ITEM_INSET_Y: f32 = 3.0;
@@ -115,27 +121,71 @@ pub fn battery_visual(
     (icon, color, Some(format!("{pct}%")))
 }
 
-/// Selects up to `max_slots` visible taskbar entries, keeping the activated window visible
-/// even when it lies beyond the overflow cutoff. Returns `(visible_entries, hidden_count)`.
-fn select_visible_toplevels(
-    toplevels: &[ToplevelInfo],
-    max_slots: usize,
-) -> (Vec<&ToplevelInfo>, usize) {
-    if max_slots == 0 || toplevels.is_empty() {
-        return (Vec::new(), toplevels.len());
-    }
-    if toplevels.len() <= max_slots {
-        return (toplevels.iter().collect(), 0);
-    }
+/// A window in the taskbar and the workspace it is on, if known.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct TaskbarEntry<'a> {
+    window: &'a ToplevelInfo,
+    workspace: Option<&'a WorkspaceInfo>,
+}
 
-    let hidden = toplevels.len() - max_slots;
-    let mut visible: Vec<&ToplevelInfo> = toplevels.iter().take(max_slots).collect();
-    if let Some(active_idx) = toplevels.iter().position(|tl| tl.activated) {
-        if active_idx >= max_slots {
-            visible[max_slots - 1] = &toplevels[active_idx];
-        }
-    }
-    (visible, hidden)
+/// Lists the windows for the chosen taskbar view, ordered by workspace.
+///
+/// Windows on an unknown workspace come last. Both views include them, so they stay reachable.
+fn taskbar_entries(state: &AppState) -> Vec<TaskbarEntry<'_>> {
+    let show_all = state.settings.taskbar_view == TaskbarView::AllWorkspaces;
+    let known = state
+        .workspaces
+        .iter()
+        .filter(|ws| show_all || ws.active)
+        .flat_map(|ws| {
+            let on_workspace = |tl: &&ToplevelInfo| tl.workspace == Some(ws.id);
+            state
+                .toplevels
+                .iter()
+                .filter(on_workspace)
+                .map(|window| TaskbarEntry {
+                    window,
+                    workspace: Some(ws),
+                })
+        });
+    let unknown = state
+        .toplevels
+        .iter()
+        .filter(|tl| {
+            !state
+                .workspaces
+                .iter()
+                .any(|ws| tl.workspace == Some(ws.id))
+        })
+        .map(|window| TaskbarEntry {
+            window,
+            workspace: None,
+        });
+    known.chain(unknown).collect()
+}
+
+/// Picks the `max_slots` entries to show when there is no room for all, without reordering them.
+/// The focused window comes first, then windows on the current workspace, then the rest.
+fn select_visible_entries<'a>(
+    entries: &[TaskbarEntry<'a>],
+    max_slots: usize,
+) -> Vec<TaskbarEntry<'a>> {
+    let mut picked: Vec<usize> = (0..entries.len()).collect();
+    picked.sort_by_key(|&idx| {
+        let entry = entries[idx];
+        let on_current = entry.workspace.is_some_and(|ws| ws.active);
+        (!entry.window.activated, !on_current)
+    });
+    picked.truncate(max_slots);
+    picked.sort_unstable();
+    picked.into_iter().map(|idx| entries[idx]).collect()
+}
+
+/// Splits ordered entries into one slice per workspace.
+fn taskbar_groups<'e, 'a>(
+    entries: &'e [TaskbarEntry<'a>],
+) -> impl Iterator<Item = &'e [TaskbarEntry<'a>]> {
+    entries.chunk_by(|a, b| a.workspace.map(|ws| ws.id) == b.workspace.map(|ws| ws.id))
 }
 
 /// Renders the floating translucent dark pill top bar and returns updated hit regions.
@@ -293,121 +343,180 @@ pub fn render_bar(
     let clock_x = ((logical_width as f32 - clock_w) * 0.5).max(0.0);
     let clock_rect = Rect::new(clock_x, pill_y, clock_w, pill_h);
 
-    if !state.toplevels.is_empty() {
+    let entries = taskbar_entries(state);
+    if !entries.is_empty() {
         let tb_pad = bar.workspace_padding_x as f32;
         let max_tb_w = (clock_rect.x - gap - left_x).max(0.0);
-        let total = state.toplevels.len();
-        let items_width = |count: usize| -> f32 {
-            if count == 0 {
-                0.0
-            } else {
-                tb_pad * 2.0
-                    + (count as f32) * TASKBAR_ITEM_WIDTH
-                    + ((count - 1) as f32) * TASKBAR_ITEM_GAP
-            }
+        let total = entries.len();
+
+        // Group names only help when several workspaces are on show.
+        let small_font_size = (font.size - 1.5).max(9.5);
+        let show_labels = state.settings.taskbar_view == TaskbarView::AllWorkspaces;
+        let label_widths: Vec<(u32, f32)> = state
+            .workspaces
+            .iter()
+            .filter(|_| show_labels)
+            .map(|ws| {
+                let (w, _) =
+                    text.measure_line(&ws.name, &font.family, small_font_size, ws.active, scale);
+                (ws.id, w + TASKBAR_LABEL_PAD_X * 2.0)
+            })
+            .collect();
+        let label_width = |ws: Option<&WorkspaceInfo>| -> f32 {
+            ws.and_then(|ws| label_widths.iter().find(|(id, _)| *id == ws.id))
+                .map_or(0.0, |(_, w)| *w)
+        };
+        let items_width = |visible: &[TaskbarEntry]| -> f32 {
+            let groups_w: f32 = taskbar_groups(visible)
+                .map(|group| {
+                    label_width(group[0].workspace)
+                        + (group.len() as f32) * TASKBAR_ITEM_WIDTH
+                        + ((group.len() - 1) as f32) * TASKBAR_ITEM_GAP
+                })
+                .sum();
+            let group_gaps = taskbar_groups(visible).count().saturating_sub(1);
+            tb_pad * 2.0 + groups_w + (group_gaps as f32) * TASKBAR_GROUP_GAP
         };
 
-        let overflow_font_size = (font.size - 1.5).max(9.5);
-        let (max_slots, overflow_badge, tb_w) = if items_width(total) <= max_tb_w {
-            (total, None, items_width(total))
+        let (visible, overflow_badge, tb_w) = if items_width(&entries) <= max_tb_w {
+            let w = items_width(&entries);
+            (entries, None, w)
         } else {
-            let mut chosen: Option<(usize, String, f32, f32)> = None;
+            let mut chosen: Option<(Vec<TaskbarEntry>, String, f32, f32)> = None;
             for slots in (1..total).rev() {
-                let hidden = total - slots;
-                let badge = format!("+{hidden}");
+                let visible = select_visible_entries(&entries, slots);
+                let badge = format!("+{}", total - slots);
                 let (bw, _) =
-                    text.measure_line(&badge, &font.family, overflow_font_size, false, scale);
+                    text.measure_line(&badge, &font.family, small_font_size, false, scale);
                 let badge_w = bw + 6.0;
-                let candidate_w = items_width(slots) + TASKBAR_ITEM_GAP + badge_w;
+                let candidate_w = items_width(&visible) + TASKBAR_ITEM_GAP + badge_w;
                 if candidate_w <= max_tb_w {
-                    chosen = Some((slots, badge, badge_w, candidate_w));
+                    chosen = Some((visible, badge, badge_w, candidate_w));
                     break;
                 }
             }
-            if let Some((slots, badge, badge_w, w)) = chosen {
-                (slots, Some((badge, badge_w)), w)
-            } else if items_width(1) <= max_tb_w {
-                (1, None, items_width(1))
+            if let Some((visible, badge, badge_w, w)) = chosen {
+                (visible, Some((badge, badge_w)), w)
             } else {
-                (0, None, 0.0)
+                let single = select_visible_entries(&entries, 1);
+                let w = items_width(&single);
+                if w <= max_tb_w {
+                    (single, None, w)
+                } else {
+                    (Vec::new(), None, 0.0)
+                }
             }
         };
 
-        let (visible_toplevels, _) = select_visible_toplevels(&state.toplevels, max_slots);
-        if !visible_toplevels.is_empty() {
+        if !visible.is_empty() {
             let tb_pill = Rect::new(left_x, pill_y, tb_w, pill_h);
             fill_rounded_rect(pixmap, tb_pill, bar.pill_radius, pill_bg, scale);
 
+            let divider_color = colors.muted_color().with_alpha(0.4);
             let mut tx = left_x + tb_pad;
-            for tl in visible_toplevels {
-                let item_rect = Rect::new(tx, inner_y, TASKBAR_ITEM_WIDTH, inner_h);
-                let target = BarHitTarget::Toplevel(tl.id);
-                let is_hovered = state.hovered_bar_target.as_ref() == Some(&target);
-
-                if tl.activated {
-                    fill_rounded_rect(pixmap, item_rect, INNER_PILL_RADIUS, hover_bg, scale);
-                    let underline_rect = Rect::new(
-                        item_rect.x + ACTIVE_UNDERLINE_INSET_X,
-                        item_rect.y + item_rect.height - ACTIVE_UNDERLINE_HEIGHT,
-                        (item_rect.width - ACTIVE_UNDERLINE_INSET_X * 2.0).max(1.0),
-                        ACTIVE_UNDERLINE_HEIGHT,
+            for (idx, group) in taskbar_groups(&visible).enumerate() {
+                if idx > 0 {
+                    // The previous item already added its own gap.
+                    tx -= TASKBAR_ITEM_GAP;
+                    let divider = Rect::new(
+                        tx + (TASKBAR_GROUP_GAP - 1.0) * 0.5,
+                        pill_y + (pill_h - TASKBAR_DIVIDER_HEIGHT) * 0.5,
+                        1.0,
+                        TASKBAR_DIVIDER_HEIGHT,
                     );
-                    fill_rounded_rect(
-                        pixmap,
-                        underline_rect,
-                        ACTIVE_UNDERLINE_HEIGHT * 0.5,
-                        colors.accent_color(),
-                        scale,
-                    );
-                } else if is_hovered {
-                    fill_rounded_rect(pixmap, item_rect, INNER_PILL_RADIUS, hover_bg, scale);
+                    fill_rounded_rect(pixmap, divider, 0.0, divider_color, scale);
+                    tx += TASKBAR_GROUP_GAP;
                 }
-
-                if let Some(icon) = icons.get_or_load(&tl.app_id, TASKBAR_ICON_PX, scale) {
-                    let icon_w = icon.width() as f32;
-                    let icon_h = icon.height() as f32;
-                    let dst_x = (item_rect.x * scale + (item_rect.width * scale - icon_w) * 0.5)
-                        .round() as i32;
-                    let dst_y = (item_rect.y * scale + (item_rect.height * scale - icon_h) * 0.5)
-                        .round() as i32;
-                    let paint = PixmapPaint {
-                        opacity: if tl.minimized { 0.5 } else { 1.0 },
-                        blend_mode: BlendMode::SourceOver,
-                        quality: FilterQuality::Nearest,
-                    };
-                    pixmap.draw_pixmap(
-                        dst_x,
-                        dst_y,
-                        icon.as_ref().as_ref(),
-                        &paint,
-                        Transform::identity(),
-                        None,
-                    );
-                } else {
-                    let base_color = if tl.activated {
-                        colors.fg_color()
+                if let Some(ws) = group[0].workspace.filter(|_| show_labels) {
+                    let label_rect = Rect::new(tx, inner_y, label_width(Some(ws)), inner_h);
+                    let label_color = if ws.active {
+                        colors.accent_color()
                     } else {
                         colors.muted_color()
                     };
-                    let glyph_color = if tl.minimized {
-                        base_color.with_alpha(0.5)
-                    } else {
-                        base_color
-                    };
                     text.draw_text_centered(
                         pixmap,
-                        ICON_WINDOW_FALLBACK,
-                        item_rect,
-                        &font.icon_family,
-                        font.size,
-                        true,
-                        glyph_color,
+                        &ws.name,
+                        label_rect,
+                        &font.family,
+                        small_font_size,
+                        ws.active,
+                        label_color,
                         scale,
                     );
+                    tx += label_rect.width;
                 }
+                for TaskbarEntry { window: tl, .. } in group {
+                    let item_rect = Rect::new(tx, inner_y, TASKBAR_ITEM_WIDTH, inner_h);
+                    let target = BarHitTarget::Toplevel(tl.id);
+                    let is_hovered = state.hovered_bar_target.as_ref() == Some(&target);
 
-                layout.regions.push((item_rect, target));
-                tx += TASKBAR_ITEM_WIDTH + TASKBAR_ITEM_GAP;
+                    if tl.activated {
+                        fill_rounded_rect(pixmap, item_rect, INNER_PILL_RADIUS, hover_bg, scale);
+                        let underline_rect = Rect::new(
+                            item_rect.x + ACTIVE_UNDERLINE_INSET_X,
+                            item_rect.y + item_rect.height - ACTIVE_UNDERLINE_HEIGHT,
+                            (item_rect.width - ACTIVE_UNDERLINE_INSET_X * 2.0).max(1.0),
+                            ACTIVE_UNDERLINE_HEIGHT,
+                        );
+                        fill_rounded_rect(
+                            pixmap,
+                            underline_rect,
+                            ACTIVE_UNDERLINE_HEIGHT * 0.5,
+                            colors.accent_color(),
+                            scale,
+                        );
+                    } else if is_hovered {
+                        fill_rounded_rect(pixmap, item_rect, INNER_PILL_RADIUS, hover_bg, scale);
+                    }
+
+                    if let Some(icon) = icons.get_or_load(&tl.app_id, TASKBAR_ICON_PX, scale) {
+                        let icon_w = icon.width() as f32;
+                        let icon_h = icon.height() as f32;
+                        let dst_x = (item_rect.x * scale + (item_rect.width * scale - icon_w) * 0.5)
+                            .round() as i32;
+                        let dst_y = (item_rect.y * scale
+                            + (item_rect.height * scale - icon_h) * 0.5)
+                            .round() as i32;
+                        let paint = PixmapPaint {
+                            opacity: if tl.minimized { 0.5 } else { 1.0 },
+                            blend_mode: BlendMode::SourceOver,
+                            quality: FilterQuality::Nearest,
+                        };
+                        pixmap.draw_pixmap(
+                            dst_x,
+                            dst_y,
+                            icon.as_ref().as_ref(),
+                            &paint,
+                            Transform::identity(),
+                            None,
+                        );
+                    } else {
+                        let base_color = if tl.activated {
+                            colors.fg_color()
+                        } else {
+                            colors.muted_color()
+                        };
+                        let glyph_color = if tl.minimized {
+                            base_color.with_alpha(0.5)
+                        } else {
+                            base_color
+                        };
+                        text.draw_text_centered(
+                            pixmap,
+                            ICON_WINDOW_FALLBACK,
+                            item_rect,
+                            &font.icon_family,
+                            font.size,
+                            true,
+                            glyph_color,
+                            scale,
+                        );
+                    }
+
+                    layout.regions.push((item_rect, target));
+                    tx += TASKBAR_ITEM_WIDTH + TASKBAR_ITEM_GAP;
+                }
             }
 
             if let Some((badge, badge_w)) = overflow_badge {
@@ -417,7 +526,7 @@ pub fn render_bar(
                     &badge,
                     badge_rect,
                     &font.family,
-                    overflow_font_size,
+                    small_font_size,
                     false,
                     colors.muted_color(),
                     scale,
@@ -741,6 +850,7 @@ mod tests {
                 title: "Normal".into(),
                 activated: false,
                 minimized: false,
+                workspace: None,
             },
             ToplevelInfo {
                 id: 20,
@@ -748,6 +858,7 @@ mod tests {
                 title: "Active".into(),
                 activated: true,
                 minimized: false,
+                workspace: None,
             },
             ToplevelInfo {
                 id: 30,
@@ -755,6 +866,7 @@ mod tests {
                 title: "Minimized".into(),
                 activated: false,
                 minimized: true,
+                workspace: None,
             },
         ];
         pixmap.fill(tiny_skia::Color::TRANSPARENT);
@@ -900,6 +1012,7 @@ mod tests {
             title: "Window".into(),
             activated: false,
             minimized: false,
+            workspace: None,
         }];
 
         let mut pixmap = Pixmap::new(1280, 36).unwrap();
@@ -1185,45 +1298,131 @@ mod tests {
         assert!(bat_rect_some.width > bat_rect_none.width);
     }
 
-    #[test]
-    fn select_visible_toplevels_preserves_active_window_when_capped() {
-        let windows: Vec<ToplevelInfo> = (0..10)
-            .map(|i| ToplevelInfo {
-                id: i,
-                app_id: format!("app-{i}"),
-                title: format!("Window {i}"),
-                activated: i == 8,
-                minimized: false,
+    fn workspaces(active: u32) -> Vec<WorkspaceInfo> {
+        (1..=4)
+            .map(|id| WorkspaceInfo {
+                id,
+                name: id.to_string(),
+                active: id == active,
+                urgent: false,
+                hidden: false,
+                coordinates: vec![id],
             })
+            .collect()
+    }
+
+    /// Windows `0..`, each on the given workspace.
+    fn windows_on(workspaces: &[Option<u32>]) -> Vec<ToplevelInfo> {
+        (0..)
+            .zip(workspaces)
+            .map(|(id, workspace)| ToplevelInfo {
+                id,
+                app_id: format!("labbar-missing-icon-{id}"),
+                title: format!("Window {id}"),
+                activated: false,
+                minimized: false,
+                workspace: *workspace,
+            })
+            .collect()
+    }
+
+    fn window_ids(entries: &[TaskbarEntry]) -> Vec<u32> {
+        entries.iter().map(|entry| entry.window.id).collect()
+    }
+
+    #[test]
+    fn all_workspaces_view_groups_windows_and_puts_unknown_ones_last() {
+        let mut state = AppState::new(Theme::default(), Local::now());
+        state.workspaces = workspaces(2);
+        // Workspace 9 no longer exists, so window 3 counts as unknown.
+        state.toplevels = windows_on(&[Some(3), None, Some(1), Some(9), Some(3), Some(1)]);
+
+        let entries = taskbar_entries(&state);
+        let groups: Vec<(Option<u32>, Vec<u32>)> = taskbar_groups(&entries)
+            .map(|group| (group[0].workspace.map(|ws| ws.id), window_ids(group)))
             .collect();
+        assert_eq!(
+            groups,
+            vec![
+                (Some(1), vec![2, 5]),
+                (Some(3), vec![0, 4]),
+                (None, vec![1, 3]),
+            ]
+        );
+    }
 
-        let (vis, hidden) = select_visible_toplevels(&windows, 4);
-        assert_eq!(hidden, 6);
-        let ids: Vec<u32> = vis.into_iter().map(|t| t.id).collect();
-        assert_eq!(ids, vec![0, 1, 2, 8]);
+    #[test]
+    fn current_workspace_view_hides_only_windows_known_to_be_elsewhere() {
+        let mut state = AppState::new(Theme::default(), Local::now());
+        state.settings.taskbar_view = TaskbarView::CurrentWorkspace;
+        state.workspaces = workspaces(1);
+        state.toplevels = windows_on(&[Some(2), Some(1), None, Some(1)]);
+        assert_eq!(window_ids(&taskbar_entries(&state)), vec![1, 3, 2]);
 
-        let (empty, hidden_all) = select_visible_toplevels(&windows, 0);
-        assert!(empty.is_empty());
-        assert_eq!(hidden_all, 10);
+        state.workspaces = workspaces(4);
+        assert_eq!(window_ids(&taskbar_entries(&state)), vec![2]);
 
-        let (all, hidden_none) = select_visible_toplevels(&windows, 20);
-        assert_eq!(all.len(), 10);
-        assert_eq!(hidden_none, 0);
+        // Without workspace support in the compositor, every window stays visible.
+        state.workspaces.clear();
+        assert_eq!(window_ids(&taskbar_entries(&state)), vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn overflow_keeps_the_focused_window_then_the_current_workspace() {
+        let mut state = AppState::new(Theme::default(), Local::now());
+        state.workspaces = workspaces(2);
+        state.toplevels = windows_on(&[
+            Some(1),
+            Some(1),
+            Some(1),
+            Some(2),
+            Some(2),
+            Some(3),
+            Some(3),
+        ]);
+        state.toplevels[6].activated = true;
+        let entries = taskbar_entries(&state);
+
+        let pick = |slots| window_ids(&select_visible_entries(&entries, slots));
+        assert_eq!(pick(0), Vec::<u32>::new());
+        assert_eq!(pick(1), vec![6]);
+        assert_eq!(pick(3), vec![3, 4, 6]);
+        assert_eq!(pick(4), vec![0, 3, 4, 6]);
+        assert_eq!(pick(20), vec![0, 1, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn groups_are_set_apart_from_each_other() {
+        let mut state = AppState::new(Theme::default(), Local::now());
+        state.workspaces = workspaces(1);
+        state.toplevels = windows_on(&[Some(1), Some(2), Some(1), None]);
+
+        let mut pixmap = Pixmap::new(1280, 36).unwrap();
+        let layout = render_bar(
+            &mut pixmap.as_mut(),
+            &mut TextRenderer::new(),
+            &mut IconCache::new(),
+            &state,
+            1280,
+            1.0,
+        );
+        assert_no_overlaps(&layout);
+
+        let gap_between = |left, right| {
+            let left = find_region(&layout, &BarHitTarget::Toplevel(left));
+            find_region(&layout, &BarHitTarget::Toplevel(right)).x - (left.x + left.width)
+        };
+        let approx = |a: f32, b: f32| (a - b).abs() < 0.01;
+        assert!(approx(gap_between(0, 2), TASKBAR_ITEM_GAP));
+        // The second group starts with its workspace name, the unknown one does not.
+        assert!(gap_between(2, 1) > TASKBAR_GROUP_GAP + TASKBAR_LABEL_PAD_X * 2.0);
+        assert!(approx(gap_between(1, 3), TASKBAR_GROUP_GAP));
     }
 
     #[test]
     fn taskbar_caps_width_before_clock_without_overlap() {
         let mut state = AppState::new(Theme::default(), Local::now());
-        state.workspaces = (1..=4)
-            .map(|id| WorkspaceInfo {
-                id,
-                name: id.to_string(),
-                active: id == 1,
-                urgent: false,
-                hidden: false,
-                coordinates: vec![id],
-            })
-            .collect();
+        state.workspaces = workspaces(1);
         state.toplevels = (1..=20)
             .map(|id| ToplevelInfo {
                 id,
@@ -1231,6 +1430,7 @@ mod tests {
                 title: format!("App {id}"),
                 activated: id == 18,
                 minimized: false,
+                workspace: (id > 2).then_some(id % 5),
             })
             .collect();
 
@@ -1295,6 +1495,7 @@ mod tests {
                 title: format!("App {id}"),
                 activated: id == 1,
                 minimized: false,
+                workspace: None,
             })
             .collect();
 

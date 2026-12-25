@@ -53,6 +53,7 @@ panic = "abort"
 3. **Clickable App-Icon Taskbar (`zwlr_foreign_toplevel_manager_v1`):**
    * Track open toplevels (`app_id`, `title`, `state` including `activated`/`minimized`). Stage updates and publish on `done`.
    * Resolve `app_id` → `.desktop` icon path once and cache the rasterized `tiny-skia::Pixmap` at `18×18` logical px (scaled to buffer scale, bounded LRU cache).
+   * **Workspace of a window:** No protocol reports it, so it is inferred. A window opens on the current workspace, and the focused window is on the current workspace. The pair is read only after a `wl_display.sync` round trip, because the workspace and window reports can arrive separately, and never while a popover holds the keyboard. Windows already open at startup have no workspace until they are focused.
    * **Left-click:** Toggle focus/minimize (`set_minimized` if already active, else `unset_minimized` + `activate`).
    * **Middle-click:** `close()`.
 4. **Native Integrated Popovers (`xdg_popup`):**
@@ -84,7 +85,7 @@ panic = "abort"
 
 ### Module State Highlights
 * **Workspaces:** Inactive numbers are `muted` on transparent; active workspace is a solid **coral (`#ff7f6b`)** pill (`7px` radius) with `#16161e` text.
-* **Taskbar:** Collapses/hides completely when no windows are open. Open windows show `18×18` full-color icons; active window gets a `#2a2c3a` pill + `2px` bottom **coral (`#ff7f6b`)** underline; minimized windows render at `50%` opacity.
+* **Taskbar:** Collapses/hides completely when there are no windows to show. Groups are separated by a thin divider and start with the workspace name (**coral** for the current one, otherwise `muted`). When space runs out, the focused window and the current workspace are kept first. Open windows show `18×18` full-color icons; active window gets a `#2a2c3a` pill + `2px` bottom **coral (`#ff7f6b`)** underline; minimized windows render at `50%` opacity.
 * **Popovers:** Solid `#16161e` background, `1px solid #2a2c3a` border, `10px` corner radius, `#2a2c3a` row hover, **coral (`#ff7f6b`)** slider fills and active toggle pills.
 
 ### Optional `~/.config/labbar/theme.toml`
@@ -103,7 +104,7 @@ Loaded on startup (falling back to compiled-in defaults above) so colors, bar he
 * **Left:**
   * `Apps` pill → spawns `fuzzel` (`scripts.launcher`)
   * Workspaces pill (`1 2 3 4`) → clickable `ext-workspace-v1` pills (coral active highlight)
-  * Taskbar pill → full-color app icons (`wlr-foreign-toplevel-management`, hidden when empty)
+  * Taskbar pill → full-color app icons (`wlr-foreign-toplevel-management`, hidden when empty), either all windows grouped by workspace (default) or only those on the current workspace
 * **Center:**
   * Clock pill (`ddd MMM d  h:mm a`, waking strictly on minute boundaries) → left-click opens **Calendar Popover**; right-click spawns `scripts.notifications` (`~/.config/labwc/scripts/notifications.sh`)
   * DND pill (only visible when `makoctl mode` contains `do-not-disturb`, amber bell icon) → left-click toggles DND
@@ -128,6 +129,7 @@ Loaded on startup (falling back to compiled-in defaults above) so colors, bar he
 4. **Control Center Popover:**
    * **Display & Keyboard Brightness:** Coral drag sliders reading `/sys/class/backlight/*` and `/sys/class/leds/*kbd_backlight*`, writing via `org.freedesktop.login1.Session.SetBrightness` (no root/polkit required).
    * **Battery Card:** Reads `/sys/class/power_supply/*` directly (`capacity`, `status`, `energy_now`/`power_now` or `charge_now`/`current_now` + `voltage_now`) for percentage, wattage, and time remaining—zero `upower` dependency. Instant plug/unplug via `NETLINK_KOBJECT_UEVENT` + refresh on minute boundary.
+   * **Show apps:** Two-segment switch between the taskbar views **All desktops** and **This desktop**, saved in `~/.local/state/labbar/settings.toml`. Hidden if the compositor has no workspaces.
    * **Quick Action Grid:** Do Not Disturb toggle (`makoctl`), Screenshot (`screenshot.sh`), Display Scale (`scale.sh`), Keybinds (`keybinds.sh`), Lock (`lock.sh`), Suspend (immediate), Reboot & Power Off (two-step `"Confirm?"` 3-second inline confirm via `org.freedesktop.login1.Manager`).
 5. **Calendar Popover:**
    * **Calendar:** Six-week month grid starting on Sunday, with today in coral, previous/next month buttons, and a **Today** button while another month is shown.
