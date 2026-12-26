@@ -39,7 +39,7 @@ strip = true
 panic = "abort"
 ```
 
-* **Wayland Client:** `smithay-client-toolkit` (`0.21.1`, without `calloop`) + `wayland-client` + `wayland-protocols` (`ext_workspace_v1`, `wp_fractional_scale_v1`, `wp_viewporter`) + `wayland-protocols-wlr` (`zwlr_foreign_toplevel_manager_v1`, `zwlr_layer_shell_v1`). Driven on the single-threaded `tokio` `current_thread` runtime via `AsyncFd`.
+* **Wayland Client:** `smithay-client-toolkit` (`0.21.1`, without `calloop`) + `wayland-client` + `wayland-protocols` (`ext_workspace_v1`, `ext_data_control_v1`, `wp_fractional_scale_v1`, `wp_viewporter`) + `wayland-protocols-wlr` (`zwlr_foreign_toplevel_manager_v1`, `zwlr_layer_shell_v1`). Driven on the single-threaded `tokio` `current_thread` runtime via `AsyncFd`.
 * **2D Rendering & Icons:** `tiny-skia` (rounded rects, pills, sliders, alpha compositing), `cosmic-text` (HiDPI text + Font Awesome / Nerd Font glyphs), `resvg` + `image` (PNG-only; SVG/PNG `.desktop` app icons), `freedesktop-icons` (icon theme lookup with bounded in-memory cache).
 * **System Backends:** `zbus` (`default-features = false, features = ["tokio"]` for `iwd`, `bluez`, `org.freedesktop.login1`), `tokio` (single-threaded `current_thread` runtime to minimize thread stack overhead on 16 KiB pages), `wpctl` CLI wrapper for v1 audio, `toml` + `serde` (`theme.toml` loader).
 
@@ -64,6 +64,11 @@ panic = "abort"
    * Anchor `xdg_positioner` to the clicked bar widget's bounding rectangle (`Gravity::Bottom`, `Anchor::BottomRight` for right-side widgets, `Anchor::Bottom` for the centered clock).
    * Set the bar's keyboard interactivity to `Exclusive` just before opening the popup and back to `None` on close, so `Esc` reaches `labbar` and closes the popup. The popup grab alone does not move keyboard focus.
    * Call `xdg_popup::grab(seat, serial)` so clicking anywhere outside the popup triggers `popup_done`, which destroys the popup and drops its dedicated `wl_shm` `SlotPool`.
+5. **Clipboard (`ext_data_control_v1`):**
+   * Read everything that is put on the clipboard once, at most one text, HTML, file list and image format each, and leave the program that owns it in charge. It can offer more formats than labbar keeps.
+   * When the clipboard has been empty for 250 ms because that program closed, put the kept item on it. Filling it at once would lose the next copy from programs that empty it between two copies, such as Chromium. labbar's own offers carry the type `application/x-labbar-clipboard`, so that it does not read them back.
+   * Never read anything offered with `x-kde-passwordManagerHint`, and do not replace it when it goes away. Ignore the primary selection.
+   * Keep at most 20 items and 8 MB, except that the newest item stays up to 32 MB per format. Never write items to disk or to the log.
 
 ---
 
@@ -113,6 +118,7 @@ Loaded on startup (falling back to compiled-in defaults above) so colors, bar he
   * DND pill (only visible when `makoctl mode` contains `do-not-disturb`, amber bell icon) → left-click toggles DND
 * **Right:**
   * **Unified Status Cluster pill** (`7px` padding per item):
+    * **Clipboard** → left-click opens **Clipboard Popover** (hidden if the compositor lacks `ext_data_control_v1`)
     * **Wi-Fi** → left-click opens **Wi-Fi Popover**; right-click toggles Wi-Fi power
     * **Bluetooth** → left-click opens **Bluetooth Popover**; right-click toggles BT power
     * **Volume** → left-click opens **Audio Popover**; right-click toggles mute; scroll adjusts volume + triggers `osd.sh volume`
@@ -137,3 +143,6 @@ Loaded on startup (falling back to compiled-in defaults above) so colors, bar he
 5. **Calendar Popover:**
    * **Calendar:** Six-week month grid starting on Sunday, with today in coral, previous/next month buttons, and a **Today** button while another month is shown.
    * **Notifications:** `fr.emersion.Mako` `ListNotifications` + `ListHistory` over the session D-Bus, newest first, one line each for summary and body. Read once each time the popover opens over a connection that is closed again right away, so nothing listens while idle. Never auto-starts mako. Volume and brightness pop-ups from `osd.sh` (app name `osd`) are left out.
+6. **Clipboard Popover:**
+   * **UI:** Header with a **Clear** button; scrollable list of copied items, newest first, one line each with an icon for text, image or files. The item on the clipboard now has the coral row highlight.
+   * **Actions:** Clicking an item puts it back on the clipboard, moves it to the top and closes the popover. A **×** on the hovered row removes the item. Removing the item that is on the clipboard, or **Clear**, also empties the clipboard.

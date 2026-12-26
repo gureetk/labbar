@@ -3,6 +3,7 @@ use chrono::{DateTime, Local, NaiveDate};
 use crate::backends::{
     AudioState, BatteryState, BluetoothState, BrightnessState, Notification, WifiState,
 };
+use crate::clipboard::Clipboard;
 use crate::settings::{Settings, TaskbarView};
 use crate::theme::Theme;
 
@@ -80,6 +81,7 @@ pub enum PopupKind {
     Audio,
     ControlCenter,
     Calendar,
+    Clipboard,
 }
 
 /// Interactive hit targets rendered on the top bar.
@@ -90,6 +92,7 @@ pub enum BarHitTarget {
     Toplevel(u32),
     Clock,
     Dnd,
+    Clipboard,
     Wifi,
     Bluetooth,
     Volume,
@@ -142,6 +145,11 @@ pub enum UiAction {
         final_write: bool,
     },
 
+    // Clipboard (items by id)
+    ClipboardUse(u32),
+    ClipboardRemove(u32),
+    ClipboardClear,
+
     // Wi-Fi
     WifiSetPowered(bool),
     WifiScan,
@@ -189,6 +197,8 @@ pub struct AppState {
     /// Recent notifications, newest first, as of the last time the calendar popover opened.
     /// `None` when they could not be read.
     pub notifications: Option<Vec<Notification>>,
+    /// `None` when the compositor does not let labbar see the clipboard.
+    pub clipboard: Option<Clipboard>,
     pub workspaces: Vec<WorkspaceInfo>,
     pub toplevels: Vec<ToplevelInfo>,
     pub wifi: WifiState,
@@ -215,6 +225,7 @@ impl AppState {
             today: now.date_naive(),
             dnd_active: false,
             notifications: Some(Vec::new()),
+            clipboard: None,
             workspaces: Vec::new(),
             toplevels: Vec::new(),
             wifi: WifiState::default(),

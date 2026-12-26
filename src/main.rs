@@ -1,4 +1,5 @@
 mod backends;
+mod clipboard;
 mod clock;
 mod controller;
 mod render;
@@ -72,7 +73,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let (globals, mut event_queue) = registry_queue_init::<WaylandState>(&conn)?;
     let qh = event_queue.handle();
 
-    let mut wayland = WaylandState::new(&globals, &qh, app)?;
+    let mut wayland = WaylandState::new(&globals, &qh, app, events.clone())?;
     event_queue.roundtrip(&mut wayland)?;
     wayland.mark_started();
 

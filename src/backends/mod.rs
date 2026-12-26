@@ -21,6 +21,7 @@ use wifi_iwd::IwdWifi as Wifi;
 #[cfg(feature = "fedora-test")]
 use wifi_nm::NmWifi as Wifi;
 
+use crate::clipboard::Format;
 use crate::state::clamp_unit;
 
 #[derive(Debug, thiserror::Error)]
@@ -83,6 +84,15 @@ pub enum BackendEvent {
     DndUpdated(bool),
     /// Recent notifications, newest first, or `None` when they could not be read.
     NotificationsUpdated(Option<Vec<Notification>>),
+    /// What was put on the clipboard as the `copy`th thing since labbar started.
+    Copied {
+        copy: u32,
+        formats: Vec<Format>,
+    },
+    /// The clipboard became empty a moment ago, after the `copy`th thing was on it.
+    ClipboardEmptied {
+        copy: u32,
+    },
     Failed(Failure),
     /// A new Wi-Fi network needs a password. The sender stops waiting by closing `reply`.
     PasswordNeeded {

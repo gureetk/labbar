@@ -2,6 +2,7 @@ pub mod audio_popup;
 pub mod bar_view;
 pub mod bt_popup;
 pub mod calendar_popup;
+pub mod clipboard_popup;
 pub mod control_popup;
 pub mod widgets;
 pub mod wifi_popup;
@@ -84,6 +85,7 @@ pub fn create_popup_view(kind: PopupKind) -> Box<dyn PopupView> {
         PopupKind::Audio => Box::new(audio_popup::AudioPopup::new()),
         PopupKind::ControlCenter => Box::new(control_popup::ControlCenterPopup::new()),
         PopupKind::Calendar => Box::new(calendar_popup::CalendarPopup::new()),
+        PopupKind::Clipboard => Box::new(clipboard_popup::ClipboardPopup::new()),
     }
 }
 

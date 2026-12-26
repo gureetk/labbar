@@ -28,6 +28,7 @@ Floating translucent dark pills (`#16161e` @ 92% opacity, `10px` radius) with co
 | **Left** | **Taskbar** (`wlr-foreign-toplevel`) *(grouped by workspace, or only the current one; collapses when empty; caps before clock with `+N`)* | Focus / minimize toggle | — | Close window | — |
 | **Center** | **Clock** (`ddd MMM d  h:mm a`) | Open Calendar popover | Launch `scripts.notifications` | — | — |
 | **Center** | **DND** pill *(visible only when active)* | Toggle Do Not Disturb (`makoctl`) | — | — | — |
+| **Right** | **Clipboard** | Open Clipboard popover | — | — | — |
 | **Right** | **Wi-Fi** | Open Wi-Fi popover | Toggle Wi-Fi power | — | — |
 | **Right** | **Bluetooth** | Open Bluetooth popover | Toggle Bluetooth power | — | — |
 | **Right** | **Volume** | Open Audio popover | Toggle mute | — | Volume ±5% + `osd.sh volume` |
@@ -45,6 +46,7 @@ All popovers anchor natively to the clicked bar widget, grab focus so clicking o
 - **Audio (`wpctl`):** Smooth throttled coral drag sliders (<= 20 Hz + guaranteed final write on release), mute toggles, and selectable output sinks / input sources.
 - **Control Center (`sysfs` + `org.freedesktop.login1`):** Display & keyboard brightness drag sliders (auto-hidden if hardware lacks a backlight; the display stays at 1% or more, because at 0 many panels turn black), direct-sysfs battery telemetry card (percentage, status badge, wattage, and ETA), a **Show apps** switch for the taskbar (**All desktops** or **This desktop**), and a 2×4 quick-action grid (**Do Not Disturb**, **Screenshot**, **Display Scale**, **Keybinds**, **Lock**, immediate **Suspend**, and two-step 3-second `"Confirm?"` guards on **Reboot** and **Power Off**).
 - **Calendar (`mako`):** Month view with today highlighted and buttons to browse months, above the recent notifications (newest first, including ones hidden by Do Not Disturb). The list is read from mako each time the popover opens. mako keeps 5 past notifications by default; set `max-history=20` in `~/.config/mako/config` for more.
+- **Clipboard:** The last 20 things you copied, newest first. Click one to put it on the clipboard again and paste it with `Ctrl+V`. **×** forgets one item, and **Clear** forgets everything. See [Clipboard](#clipboard) for how it works.
 
 When something you asked for does not work, such as joining a network or pairing a device, the open popover says why. If it is closed, you get a desktop notification instead.
 
@@ -53,7 +55,7 @@ When something you asked for does not work, such as joining a network or pairing
 ## Requirements
 
 - **Build:** Rust `1.89+` (`cargo`)
-- **Compositor:** `labwc` (or another `wlroots` compositor supporting `zwlr_layer_shell_v1`, `ext_workspace_v1`, and `zwlr_foreign_toplevel_manager_v1`)
+- **Compositor:** `labwc` (or another `wlroots` compositor supporting `zwlr_layer_shell_v1`, `ext_workspace_v1`, `zwlr_foreign_toplevel_manager_v1`, and `ext_data_control_v1`)
 - **Fonts:** `Font Awesome 6 Free` (Solid) and `Font Awesome 6 Brands` for monochrome bar/popover icons (another installed major version, such as 7 on Alpine, is used if 6 is missing)
 - **System Services (all optional — missing daemons degrade gracefully):**
   - `iwd` (default Wi-Fi backend) or `NetworkManager` (when built with `--features fedora-test`)
@@ -109,6 +111,16 @@ The choice is saved in `~/.local/state/labbar/settings.toml` (or under `$XDG_STA
 - **Shown on all workspaces** (`ToggleOmnipresent`): listed under the workspace where it last had focus.
 - **Focused when you switch workspace with the launcher open:** listed under the workspace you switched to.
 
+### Clipboard
+
+On Wayland, what you copy stays in the program you copied it from, and is gone when you close that program. `labbar` keeps it, so you can still paste it. No other clipboard program is needed.
+
+- **What is kept:** text, formatted text, images, and files copied or cut in a file manager. Formats that only one program understands, such as layers in an image editor, are still lost when it closes.
+- **How much:** 20 items, and at most 8 MB together. The newest item is always kept, up to 32 MB.
+- **Privacy:** items are only in memory, never on disk, and are gone when `labbar` stops. Passwords are left out if the program marks them as passwords, as KeePassXC does. Other passwords are listed like any text until you remove them.
+
+The button is hidden if the compositor does not support `ext_data_control_v1`. `labwc` 0.9 and later do.
+
 ### External Scripts & `SIGUSR1`
 
 External scripts default to `~/.config/labwc/scripts/` (all paths support `~` expansion and can be overridden under `[scripts]` in `theme.toml`):
@@ -143,7 +155,7 @@ ldd target/release/labbar
 PID=$(pidof labbar)
 grep -E '^(Rss|Pss|Private_Dirty):' /proc/$PID/smaps_rollup
 
-# 3. Zero-idle popup shm teardown (open all 5 popovers, close them, then check)
+# 3. Zero-idle popup shm teardown (open all 6 popovers, close them, then check)
 ls -l /proc/$PID/fd | grep memfd
 grep -E '^(Rss|Pss):' /proc/$PID/smaps_rollup
 

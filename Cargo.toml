@@ -26,7 +26,7 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 freedesktop-icons = "0.4"
 
 # Single-threaded async runtime & D-Bus (no rt-multi-thread, no async-io thread)
-tokio = { version = "1", features = ["rt", "time", "process", "signal", "net", "sync", "macros"] }
+tokio = { version = "1", features = ["rt", "time", "process", "signal", "net", "io-util", "sync", "macros"] }
 zbus = { version = "6", default-features = false, features = ["object-manager", "proxy", "service", "tokio"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 
